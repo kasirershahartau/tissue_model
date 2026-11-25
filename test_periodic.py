@@ -8077,3 +8077,608 @@ class TestObjectiveTermsSelectWhatIsMinimised:
         a = p.parse_args(["find-psigma", "--mechanical-params",
                           '{"E17.5":[0.01,1,0,0]}'])
         assert a.objective_terms == ["score1", "score2"]
+
+
+class TestTimeScaleSeparation:
+    """``solve(li_interval=...)``: mechanics relaxed with lateral inhibition
+    frozen, then one lateral-inhibition step of fixed length, repeated. The
+    clock is SIGNALLING time -- k * li_interval after k cycles -- however
+    long each relaxation takes in mechanical time.
+
+    The stub mechanics: every vertex moves at speed ``v`` in x and y, and ``v``
+    halves each step, so a relaxation takes a fixed number of steps; each
+    lateral-inhibition step kicks ``v`` back up, as a change of the cells'
+    mechanical parameters would."""
+
+    KICK = 1e-2
+
+    @classmethod
+    def _build(cls, monkeypatch, decay=0.5, history=None, resume_state_path=None):
+        if history is None and resume_state_path is None:
+            sheet, solver = TestAdaptiveDt._build_solver(
+                monkeypatch, velocity_fn=lambda t, pos: np.zeros_like(pos))
+        else:
+            sheet, solver = TestResumeState._tiny_solver(
+                history=history, resume_state_path=resume_state_path)
+        state = {"v": cls.KICK, "calls": [], "v_at_call": []}
+
+        def velocity(t, pos):
+            v = state["v"]
+            state["v"] = v * decay
+            state["last_v"] = v
+            return np.full_like(pos, v)
+
+        def li_step():
+            state["calls"].append(float(solver.prev_t))
+            # (a resume's first call comes before any mechanical step)
+            state["v_at_call"].append(state.get("last_v", 0.0))
+            state["v"] = cls.KICK
+
+        solver.ode_func = velocity
+        return sheet, solver, state, li_step
+
+    @staticmethod
+    def _solve(solver, li_step, tf=0.5, **kw):
+        args = dict(tf=tf, dt=0.01, max_displacement=1e9, li_interval=0.1,
+                    li_step=li_step, quasi_static_threshold=1e-3,
+                    steady_state_statistic="median", steady_state_min_steps=4)
+        args.update(kw)
+        solver.solve(**args)
+
+    @staticmethod
+    def _frames(solver):
+        return sorted(set(round(float(t), 9) for t in solver.history.time_stamps))
+
+    def test_the_clock_is_signalling_time(self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        self._solve(solver, li_step)
+        assert self._frames(solver) == [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+        assert solver.prev_t == pytest.approx(0.5)
+        # five steps of 0.1 -- none after the frame at tf
+        assert state["calls"] == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4])
+        # every relaxation took MECHANICAL time the clock did not count:
+        # v halves from 1e-2, so ~8 steps of 0.01 per cycle
+        assert solver._loop_state["tss_mech_t"] > 6 * 0.05
+
+    def test_lateral_inhibition_only_runs_on_a_relaxed_tissue(self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        self._solve(solver, li_step)
+        # the median speed is v*sqrt(2) (x and y): under the 1e-3 cutoff
+        assert all(v * np.sqrt(2) < 1e-3 for v in state["v_at_call"])
+
+    def test_frames_are_whole_numbers_of_cycles_and_the_last_is_kept(
+            self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        self._solve(solver, li_step, save_interval=0.2)
+        assert self._frames(solver) == [0.0, 0.2, 0.4, 0.5]
+        assert len(state["calls"]) == 5
+
+    def test_a_save_interval_off_the_cycle_grid_is_refused(self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        with pytest.raises(ValueError, match="whole number"):
+            self._solve(solver, li_step, save_interval=0.15)
+
+    def test_it_needs_the_step_and_excludes_the_other_stops(self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        with pytest.raises(ValueError, match="li_step"):
+            self._solve(solver, None)
+        with pytest.raises(ValueError, match="replaces"):
+            self._solve(solver, li_step, until_steady_state=True)
+        with pytest.raises(ValueError, match="replaces"):
+            self._solve(solver, li_step, quasi_static=True)
+
+    def test_a_relaxation_that_never_ends_is_capped(self, monkeypatch, caplog):
+        sheet, solver, state, li_step = self._build(monkeypatch, decay=1.0)
+        with caplog.at_level("WARNING"):
+            self._solve(solver, li_step, tf=0.3, max_relaxation_time=0.05)
+        assert self._frames(solver) == [0.0, 0.1, 0.2, 0.3]
+        assert len(state["calls"]) == 3
+        assert solver._loop_state["tss_capped"] == 4      # cycles 0..3
+        assert "relaxation reached its cap" in caplog.text
+
+    def test_the_progress_guard_reads_mechanical_time(self, monkeypatch):
+        """The signalling clock stands still during a relaxation; that must
+        not read as a stall. Mechanical time keeps moving, so a floor the
+        mechanics easily beats never fires."""
+        import solvers
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        # A wall clock that advances 0.4 s per reading: the guard (1 s window)
+        # first looks after two steps, mid-way through cycle 0's relaxation,
+        # when the signalling clock has not moved at all.
+        ticks = iter(np.arange(0.0, 1e6, 0.4))
+        monkeypatch.setattr(solvers.time, "monotonic", lambda: next(ticks))
+        self._solve(solver, li_step, min_progress_rate=1e-6,
+                    progress_window_seconds=1.0)
+        assert solver.prev_t == pytest.approx(0.5)
+
+    def test_a_resume_from_a_relaxed_frame_takes_its_step_first(
+            self, monkeypatch, tmp_path):
+        """The original run recorded the relaxed frame and went straight to
+        its lateral-inhibition step; a resume restored from the sidecar does
+        the same, so the continuation repeats the original cycle for cycle."""
+        import resume_state
+        p = str(tmp_path / "history_resume.jsonl")
+        sheet, solver, state, li_step = self._build(monkeypatch,
+                                                    resume_state_path=p)
+        self._solve(solver, li_step)
+        rec = resume_state.read(p, 0.2)
+        assert rec["loop"]["tss_li_pending"] == 1
+
+        sheet2, solver2, state2, li_step2 = self._build(monkeypatch,
+                                                        resume_state_path=None)
+        solver2.prev_t = 0.2
+        solver2._resume_loop_state = dict(rec["loop"])
+        self._solve(solver2, li_step2)
+        assert state2["calls"] == pytest.approx([0.2, 0.3, 0.4])
+        assert solver2._loop_state["tss_mech_t"] == pytest.approx(
+            solver._loop_state["tss_mech_t"], rel=1e-12)
+
+    def test_a_resume_at_the_end_does_nothing(self, monkeypatch, tmp_path):
+        import resume_state
+        p = str(tmp_path / "history_resume.jsonl")
+        sheet, solver, state, li_step = self._build(monkeypatch,
+                                                    resume_state_path=p)
+        self._solve(solver, li_step)
+        rec = resume_state.read(p, 0.5)
+        sheet2, solver2, state2, li_step2 = self._build(monkeypatch,
+                                                        resume_state_path=None)
+        solver2.prev_t = 0.5
+        solver2._resume_loop_state = dict(rec["loop"])
+        self._solve(solver2, li_step2)
+        assert state2["calls"] == []
+        assert solver2.prev_t == pytest.approx(0.5)
+
+    def test_a_start_off_the_cycle_grid_is_refused(self, monkeypatch):
+        sheet, solver, state, li_step = self._build(monkeypatch)
+        solver.prev_t = 0.25
+        with pytest.raises(ValueError, match="cycle grid"):
+            self._solve(solver, li_step)
+
+
+class TestTimeScaleSeparationInRun:
+    """run(li_interval=...): its own folder, and a folder made in the other
+    mode (or at another interval) is never reused, resumed or returned."""
+
+    KW = dict(initial_sheet_name="arr0", gammaSC=0.0105, gammaHC_ratio=6.746,
+              alphaHC_ratio=3.5, psigma=0, preferred_area_per_cell=True,
+              quasi_static_threshold=1e-3, steady_state_statistic="median")
+
+    def test_the_folder_name_carries_the_interval(self):
+        import run_model
+        old = run_model._short_run_folder_name(**self.KW)
+        a = run_model._short_run_folder_name(li_interval=0.1, **self.KW)
+        b = run_model._short_run_folder_name(li_interval=0.05, **self.KW)
+        c = run_model._short_run_folder_name(li_interval=0.1,
+                                             max_relaxation_time=50, **self.KW)
+        assert "_tss" not in old
+        assert "_tss0.1_" in a and "_tss0.05_" in b
+        assert len({old, a, b, c}) == 4
+
+    @staticmethod
+    def _folder(tmp_path, name, li_interval):
+        d = tmp_path / name
+        d.mkdir()
+        lines = ["l: 5\n"]
+        if li_interval != "absent":
+            lines.append("li_interval: %r\n" % (li_interval,))
+        (d / "parameters.txt").write_text("".join(lines))
+        return d
+
+    def _run(self, tmp_path, monkeypatch, name, **kw):
+        import run_model
+        monkeypatch.setattr(run_model, "RESULTS_DIR", str(tmp_path))
+        args = dict(name=name, t_end=1.0, steady_state_statistic="median",
+                    quasi_static_threshold=1e-3)
+        args.update(kw)
+        return run_model.run(0.0105, 6.746, 3.5, 0, "arr0", **args)
+
+    def test_an_old_coupling_folder_is_refused(self, tmp_path, monkeypatch):
+        self._folder(tmp_path, "old", "absent")         # predates the option
+        with pytest.raises(ValueError, match="li_interval"):
+            self._run(tmp_path, monkeypatch, "old", li_interval=0.1)
+
+    def test_a_separated_folder_is_refused_to_the_old_coupling(
+            self, tmp_path, monkeypatch):
+        self._folder(tmp_path, "new", 0.1)
+        with pytest.raises(ValueError, match="li_interval"):
+            self._run(tmp_path, monkeypatch, "new")
+
+    def test_another_interval_is_refused(self, tmp_path, monkeypatch):
+        self._folder(tmp_path, "new", 0.1)
+        with pytest.raises(ValueError, match="li_interval"):
+            self._run(tmp_path, monkeypatch, "new", li_interval=0.05)
+
+    def test_the_same_interval_is_returned(self, tmp_path, monkeypatch):
+        self._folder(tmp_path, "new", 0.1)
+        assert self._run(tmp_path, monkeypatch, "new", li_interval=0.1) == "new"
+
+    def test_it_needs_both_halves_of_the_model(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="needs both"):
+            self._run(tmp_path, monkeypatch, "x", li_interval=0.1,
+                      no_differentiation=True)
+        with pytest.raises(ValueError, match="only applies"):
+            self._run(tmp_path, monkeypatch, "x", max_relaxation_time=10)
+        assert os.listdir(tmp_path) == []
+
+    def test_simulate_gets_the_interval_and_goes_to_t_end(
+            self, tmp_path, monkeypatch):
+        """The steady-state stop and the quasi-static trigger are replaced,
+        and the record says so."""
+        import run_model
+        from inner_ear_model import InnerEarModel
+        seen = {}
+
+        def fake_simulate(self, **kw):
+            seen.update(kw)
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(InnerEarModel, "simulate", fake_simulate)
+        monkeypatch.setattr(run_model, "RESULTS_DIR", str(tmp_path))
+        with pytest.raises(RuntimeError, match="stop here"):
+            run_model.run(0.0105, 6.746, 3.5, 0, None, li_interval=0.1,
+                          t_end=0.3, quasi_static_threshold=1e-3,
+                          steady_state_statistic="median", line_tension=None,
+                          max_relaxation_time=40, fit_outputs_only=True,
+                          name="tss_plumbing", seed=1)
+        assert seen["li_interval"] == 0.1
+        assert seen["max_relaxation_time"] == 40
+        assert seen["until_steady_state"] is False
+        assert seen["quasi_static"] is False
+        assert run_model._recorded_parameter(
+            str(tmp_path / "tss_plumbing"), "li_interval") == 0.1
+
+
+class TestDifferentiationWindow:
+    """Change 2 of the pT fit: events are counted over the experiment's
+    observation period, [t0, t0 + window], not to the end of the run; t0 is
+    chosen only where the window fits; a window that does not fit raises."""
+
+    THR = 0.5
+    TIMES = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+
+    @classmethod
+    def _history(cls, delta_by_time):
+        """A fake history over one real 4x4 periodic sheet: ``delta_by_time``
+        maps t -> {face index: delta}; every other face stays at 0."""
+        import copy
+        base = _build_sheet_with_virtuals(4, 4)
+        base.get_opposite()
+        # the lattice builder leaves ``id`` at 0 for every face; a run sets it
+        # to the row label, which is what cells are tracked by across frames
+        base.face_df["id"] = np.arange(base.Nf)
+        times = cls.TIMES
+
+        class _History:
+            time_stamps = np.array(times)
+
+            def retrieve(self, t):
+                s = copy.deepcopy(base)
+                s.face_df["delta_level"] = 0.0
+                for f, d in delta_by_time(float(t)).items():
+                    s.face_df.loc[f, "delta_level"] = d
+                s.arrange_sheet_from_history = lambda: None
+                return s
+        return _History()
+
+    @classmethod
+    def _late_and_early(cls):
+        # face 0: an SC that becomes an HC at t=30 (inside a 40 window from 0);
+        # face 5: one that becomes an HC at t=50 (after it).
+        def delta(t):
+            return {0: 1.0 if t >= 30 else 0.0, 5: 1.0 if t >= 50 else 0.0}
+        return cls._history(delta)
+
+    def test_events_after_the_window_are_not_counted(self):
+        from cell_measures import calc_HC_neighbors_at_differentiation
+        h = self._late_and_early()
+        whole = calc_HC_neighbors_at_differentiation(
+            h, 0.0, type_by="delta_level", threshold=self.THR)
+        windowed = calc_HC_neighbors_at_differentiation(
+            h, 0.0, type_by="delta_level", threshold=self.THR, window=40.0)
+        assert len(whole) == 2 and len(windowed) == 1
+
+    def test_the_window_moves_with_t0(self):
+        from cell_measures import calc_HC_neighbors_at_differentiation
+        h = self._late_and_early()
+        # from t0=20 the window ends at 60 and holds both events
+        assert len(calc_HC_neighbors_at_differentiation(
+            h, 20.0, type_by="delta_level", threshold=self.THR,
+            window=40.0)) == 2
+
+    def test_a_window_that_does_not_fit_raises(self):
+        from cell_measures import calc_HC_neighbors_at_differentiation
+        h = self._late_and_early()
+        with pytest.raises(ValueError, match="window"):
+            calc_HC_neighbors_at_differentiation(
+                h, 30.0, type_by="delta_level", threshold=self.THR, window=40.0)
+
+    def test_a_cell_that_reverts_inside_the_window_is_not_an_event(self):
+        """HC at t=30, SC again from t=50: at the window's end (t=40 from
+        t0=0) it is an HC, so it counts; from t0=20 (end 60) it does not."""
+        from cell_measures import calc_HC_neighbors_at_differentiation
+        h = self._history(lambda t: {0: 1.0 if 30 <= t < 50 else 0.0})
+        kw = dict(type_by="delta_level", threshold=self.THR, window=40.0)
+        assert len(calc_HC_neighbors_at_differentiation(h, 0.0, **kw)) == 1
+        assert len(calc_HC_neighbors_at_differentiation(h, 20.0, **kw)) == 0
+
+    def test_the_differentiating_fraction_reads_the_window_end(self):
+        from cell_measures import \
+            calc_percentage_of_differentiating_by_initial_neighbors as pct
+        h = self._late_and_early()
+        kw = dict(max_number_of_neighbors=2, type_by="delta_level",
+                  threshold=self.THR)
+        n_sc = 16                                  # all SCs at t0=0
+        assert np.nansum(pct(h, 0.0, **kw)) > 0
+        whole = pct(h, 0.0, **kw)
+        windowed = pct(h, 0.0, window=40.0, **kw)
+        # 0 HC neighbours at t0 for everyone: one bin holds the whole tissue
+        assert whole[0] == pytest.approx(100.0 * 2 / n_sc)
+        assert windowed[0] == pytest.approx(100.0 * 1 / n_sc)
+
+    def test_t0_is_only_chosen_where_the_window_fits(self, monkeypatch):
+        import post_processing as pp
+        h = self._late_and_early()
+        # make every frame's pair composition the same distance from the
+        # target except t=50, the best -- which a 40 window cannot follow
+        monkeypatch.setattr(
+            pp, "_sim_neighbor_pair_percentages",
+            lambda sheet, *a, **k: ((0.0, 0.0, 100.0)
+                                    if sheet.face_df.loc[5, "delta_level"] < 0.5
+                                    else (5.0, 5.0, 90.0)))
+        t_free, _, _ = pp._best_matching_frame_by_neighbor_pairs(
+            h, 5.0, 5.0, "delta_level", self.THR)
+        t_win, _, _ = pp._best_matching_frame_by_neighbor_pairs(
+            h, 5.0, 5.0, "delta_level", self.THR, latest=60.0 - 40.0)
+        assert t_free == 50.0
+        assert t_win <= 20.0
+
+    def test_the_window_is_40(self):
+        import post_processing as pp
+        assert pp.DIFFERENTIATION_WINDOW == 40.0
+        # 48 h at gamma_R = ln 2 / 0.85 h
+        assert 48 * np.log(2) / 0.85 == pytest.approx(39.14, abs=0.01)
+
+
+class TestPtFitV3Driver:
+    """pt_fit_v3: one folder per (model, repeat), hybrid runs with time-scale
+    separation and A0 per cell, and the placeholders never scored."""
+
+    MECH = {"alphaHC": 3.5, "gammaSC": 0.0105, "R_gamma": 6.746}
+    LI = {"pS": 0.1, "pR": 0.3, "pD": 0.355079}
+
+    def test_names_separate_repeats_pt_and_parameters(self):
+        import pt_fit_v3 as pf
+        base = pf.run_name("E17.5", "initial_array_0_for_E17", self.MECH, self.LI, 0.0, 1)
+        names = {
+            base,
+            pf.run_name("E17.5", "initial_array_0_for_E17", self.MECH, self.LI, 0.0, 2),
+            pf.run_name("E17.5", "initial_array_0_for_E17", self.MECH, self.LI, 0.0855, 1),
+            pf.run_name("E17.5", "initial_array_0_for_E17", self.MECH, self.LI, 0.0866, 1),
+            pf.run_name("E17.5", "initial_array_0_for_E17",
+                        dict(self.MECH, alphaHC=4.0), self.LI, 0.0, 1),
+            pf.run_name("E17.5", "initial_array_0_for_E17", self.MECH,
+                        dict(self.LI, pD=0.36), 0.0, 1),
+        }
+        assert len(names) == 6
+        assert base.startswith("hyb3_initial_array_0_for_E17_pT0.000_r1_")
+        # deterministic: the same inputs give the same folder
+        assert base == pf.run_name("E17.5", "initial_array_0_for_E17",
+                                   dict(self.MECH), dict(self.LI), 0.0, 1)
+
+    def test_a_run_is_time_scale_separated_with_the_fit_settings(self, monkeypatch):
+        import pt_fit_v3 as pf
+        seen = {}
+        monkeypatch.setattr(pf, "run", lambda *a, **kw: seen.update(args=a, **kw))
+        monkeypatch.setattr(pf, "run_summary", lambda name: {})
+        task = pf.build_tasks(["P0"], [0.08], {"P0": self.MECH}, self.LI,
+                              [3], [2], 60.0)[0]
+        res = pf.run_one(task)
+        assert res["ok"]
+        assert seen["args"] == (0.0105, 6.746, 3.5, 0.08)   # gamma before alpha
+        assert seen["li_interval"] == pf.LI_INTERVAL
+        # full frames sparse; every cycle goes to the compact record
+        assert seen["save_interval"] == pf.SAVE_INTERVAL == 5.0
+        assert res["mech"] == self.MECH and res["li"] == self.LI   # replayable
+        assert seen["steady_state_statistic"] == "median"
+        assert seen["quasi_static_threshold"] == 1e-3
+        assert seen["preferred_area_per_cell"] is True
+        assert seen["line_tension"] is None and seen["bending"] is None
+        assert seen["stress_dependent"] is True
+        assert seen["atoh_sensitivity"] == self.LI["pD"]
+        assert seen["initial_sheet_name"] == "initial_array_3_for_P0"
+        assert "seed" not in seen                     # drawn and recorded by run()
+
+    def test_a_failed_run_is_a_record_not_a_crash(self, monkeypatch):
+        import pt_fit_v3 as pf
+
+        def boom(*a, **kw):
+            raise RuntimeError("dt fell below")
+        monkeypatch.setattr(pf, "run", boom)
+        monkeypatch.setattr(pf, "run_summary", lambda name: {})
+        task = pf.build_tasks(["E17.5"], [0.0], {"E17.5": self.MECH}, self.LI,
+                              [0], [1], 60.0)[0]
+        res = pf.run_one(task)
+        assert res["ok"] is False and "dt fell below" in res["error"]
+
+    def test_the_placeholders_are_never_the_fit(self):
+        import pt_fit_v3 as pf
+        with pytest.raises(SystemExit):
+            pf.main(["--pt", "0.08", "--dry-run"])
+        with pytest.raises(SystemExit):
+            pf.main(["--pilot", "--score-only"])
+
+    def test_the_cycle_log_is_read_back(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        monkeypatch.setattr(pf, "RESULTS_DIR", str(tmp_path))
+        d = tmp_path / "r"
+        d.mkdir()
+        (d / "parameters.txt").write_text("seed: 42\n")
+        (d / "debug.log").write_text(
+            "x INFO cycle 0: t=0 relaxed in 27.5 mechanical time (2750 steps)\n"
+            "x INFO cycle 1: t=0.1 relaxed in 0.04 mechanical time (4 steps)\n"
+            "x INFO cycle 2: t=0.2 relaxed in 0.2 mechanical time (20 steps)\n"
+            "x INFO time-scale separation: 2 lateral-inhibition cycle(s) of 0.1 "
+            "to t=0.2, 27.74 mechanical time in all, 0 relaxation(s) capped\n")
+        s = pf.run_summary("r")
+        assert s["seed"] == 42 and s["cycles"] == 2 and s["capped"] == 0
+        assert s["first_relaxation"] == 27.5
+        assert s["later_relaxation_max"] == 0.2
+        assert s["total_steps"] == 2774
+
+
+class TestCycleRecord:
+    """cycles.h5: what the differentiation scoring reads, every cycle, read
+    back behind the history interface so the scoring runs on it unchanged."""
+
+    @staticmethod
+    def _sheet(seed=0):
+        s = _build_sheet_with_virtuals(4, 4)
+        s.get_opposite()
+        rng = np.random.default_rng(seed)
+        s.face_df["id"] = np.arange(s.Nf) + 100        # ids are not positions
+        s.face_df["unique_id"] = np.arange(s.Nf)
+        for c in ("notch_level", "delta_level", "repressor_level", "atoh_level"):
+            s.face_df[c] = rng.random(s.Nf)
+        return s
+
+    class _Inner:
+        def __init__(self, sheet):
+            self.sheet = sheet
+            self.lateral_inhibition_model = None
+
+    def test_a_frame_reads_back_as_the_scoring_sees_the_sheet(self, tmp_path):
+        import cycle_record
+        from cell_measures import calc_contact_with_neighbors_from_type
+        from post_processing import _sim_neighbor_pair_percentages
+        s = self._sheet()
+        w = cycle_record.CycleWriter(str(tmp_path / "cycles.h5"))
+        w.write(0.0, self._Inner(s))
+        h = cycle_record.CycleHistory(str(tmp_path / "cycles.h5"))
+        f = h.retrieve(0.0)
+        np.testing.assert_array_equal(f.face_df["id"].to_numpy(), s.face_df["id"].to_numpy())
+        np.testing.assert_array_equal(f.face_df["delta_level"].to_numpy(),
+                                      s.face_df["delta_level"].to_numpy())
+        np.testing.assert_array_equal(f.get_contact_matrix(),
+                                      np.asarray(s.get_contact_matrix()))
+        kw = dict(type_by="delta_level", threshold=0.5)
+        for ct, nt in (("HC", "HC"), ("SC", "HC"), ("all", "all")):
+            a = calc_contact_with_neighbors_from_type(s, cell_type=ct, neighbor_type=nt, **kw)
+            b = calc_contact_with_neighbors_from_type(f, cell_type=ct, neighbor_type=nt, **kw)
+            np.testing.assert_array_equal(a[0], b[0])
+            np.testing.assert_array_equal(a[1], b[1])
+        assert _sim_neighbor_pair_percentages(s, "delta_level", 0.5) == \
+            _sim_neighbor_pair_percentages(f, "delta_level", 0.5)
+
+    def test_a_cycle_written_again_replaces_and_a_resume_drops_the_tail(self, tmp_path):
+        import cycle_record
+        p = str(tmp_path / "cycles.h5")
+        w = cycle_record.CycleWriter(p)
+        for t in (0.0, 0.1, 0.2, 0.3):
+            w.write(t, self._Inner(self._sheet(int(t * 10))))
+        w.write(0.3, self._Inner(self._sheet(99)))           # same cycle again
+        h = cycle_record.CycleHistory(p)
+        np.testing.assert_allclose(h.time_stamps, [0.0, 0.1, 0.2, 0.3])
+        np.testing.assert_array_equal(h.retrieve(0.3).face_df["delta_level"].to_numpy(),
+                                      self._sheet(99).face_df["delta_level"].to_numpy())
+        assert len(h._cells) == 4 * 16
+        # a resume from t=0.1 keeps 0 and 0.1 and rewrites from there
+        w2 = cycle_record.CycleWriter(p, resume_time=0.1)
+        w2.write(0.2, self._Inner(self._sheet(7)))
+        h = cycle_record.CycleHistory(p)
+        np.testing.assert_allclose(h.time_stamps, [0.0, 0.1, 0.2])
+        np.testing.assert_array_equal(h.retrieve(0.2).face_df["delta_level"].to_numpy(),
+                                      self._sheet(7).face_df["delta_level"].to_numpy())
+
+    def test_a_fresh_run_starts_a_fresh_record(self, tmp_path):
+        import cycle_record
+        p = str(tmp_path / "cycles.h5")
+        cycle_record.CycleWriter(p).write(0.0, self._Inner(self._sheet()))
+        cycle_record.CycleWriter(p).write(5.0, self._Inner(self._sheet()))
+        np.testing.assert_allclose(cycle_record.CycleHistory(p).time_stamps, [5.0])
+
+    def test_the_solver_writes_every_cycle_not_only_the_saved_ones(self, monkeypatch):
+        sheet, solver, state, li_step = TestTimeScaleSeparation._build(monkeypatch)
+        written = []
+        TestTimeScaleSeparation._solve(solver, li_step, save_interval=0.2,
+                                       on_cycle=written.append)
+        assert written == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
+        assert TestTimeScaleSeparation._frames(solver) == [0.0, 0.2, 0.4, 0.5]
+
+    def test_simulate_makes_the_record_beside_the_archive(self):
+        import cycle_record
+        assert cycle_record.cycles_path(os.path.join("d", "history.hf5")) == \
+            os.path.join("d", "cycles.h5")
+
+
+class TestT0FollowsTheSI:
+    """t0 by SI Eq. 33, and the window self-consistency check."""
+
+    def test_sem_weighting_can_move_t0(self):
+        """The two terms have different SEMs (HC:HC 0.17, HC:SC 1.24 at P0), so
+        the weighting trades one against the other: here frame 1 is closer in
+        raw distance, frame 2 under Eq. 33."""
+        from post_processing import _best_of_match_table
+        tgt, sem = (0.8, 47.6), (0.17, 1.24)
+        rows = []
+        for t, hh, hs in ((1.0, 0.0, 47.6), (2.0, 0.8, 49.0)):
+            raw = (hh - tgt[0]) ** 2 + (hs - tgt[1]) ** 2
+            w = ((hh - tgt[0]) / sem[0]) ** 2 + ((hs - tgt[1]) / sem[1]) ** 2
+            rows.append((t, hh, hs, raw, w))
+        r = np.array(rows)
+        assert _best_of_match_table(r[:, :4])[0] == 1.0
+        assert _best_of_match_table(r[:, [0, 1, 2, 4]])[0] == 2.0
+
+    def test_compare_weights_by_the_experimental_sems(self, monkeypatch):
+        import post_processing as pp
+        seen = {}
+
+        def fake_table(history, a, b, type_by, threshold, HC_above_threshold=True,
+                       sem=None, latest=None):
+            seen["sem"] = sem
+            raise RuntimeError("stop")
+        monkeypatch.setattr(pp, "_frame_match_table", fake_table)
+        monkeypatch.setattr(pp, "load_history_file", lambda n: None)
+        with pytest.raises(RuntimeError, match="stop"):
+            pp.compare_full_model_differentiation_to_experiments(
+                "P0", model_names=["x"], t0_sem_weighted=True)
+        assert seen["sem"][0] == pytest.approx(0.1709, abs=1e-3)
+        assert seen["sem"][1] == pytest.approx(1.2416, abs=1e-3)
+        with pytest.raises(RuntimeError, match="stop"):
+            pp.compare_full_model_differentiation_to_experiments(
+                "P0", model_names=["x"])
+        assert seen["sem"] is None                     # historical default kept
+
+    def test_the_check_flags_a_best_match_in_the_excluded_tail(self, monkeypatch):
+        import pt_fit_v3 as pf
+        import post_processing as pp
+        h = TestDifferentiationWindow._late_and_early()      # frames 0..60
+        # best match at t=50, beyond 60 - 40 = 20
+        monkeypatch.setattr(pp, "_sim_neighbor_pair_percentages",
+                            lambda sheet, *a, **k: ((5.0, 5.0, 90.0)
+                                                    if sheet.face_df.loc[5, "delta_level"] > 0.5
+                                                    else (0.0, 0.0, 100.0)))
+        monkeypatch.setattr(pf, "experimental_pair_targets",
+                            lambda stage: (np.array([5.0, 5.0]), np.array([1.0, 1.0])))
+        rows = pf.t0_check({"P0": ["r"]}, {"pD": 0.5}, loader=lambda n: h)
+        assert rows[0]["t0_unrestricted"] == 50.0
+        assert rows[0]["t0"] <= 20.0 and rows[0]["consistent"] is False
+
+
+class TestResumeOnlyWhereTheTrajectoryContinues:
+    def test_the_latest_frame_with_resume_state_is_chosen(self, tmp_path):
+        import resume_state
+        import run_model
+        d = tmp_path / "run"
+        d.mkdir()
+        sheet = _build_sheet_with_virtuals(4, 4)
+        sheet.get_opposite()
+        TestForkFromSnapshot._write_minimal_history(
+            str(d / "history.hf5"), sheet, [0.0, 5.0, 10.0])
+        side = resume_state.sidecar_path(str(d / "history.hf5"))
+        for t in (0.0, 5.0):                 # killed before the 10.0 line
+            resume_state.write(side, t, {"format": 1})
+        assert run_model._latest_resumable_time(str(d)) == 5.0
+        resume_state.write(side, 10.0, {"format": 1})
+        assert run_model._latest_resumable_time(str(d)) == 10.0
+        os.remove(side)
+        assert run_model._latest_resumable_time(str(d)) is None

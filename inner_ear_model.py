@@ -1237,9 +1237,18 @@ class InnerEarModel:
                  continue_from_time=None, steady_state_min_steps=4,
                  max_wall_seconds=None, min_progress_rate=None, progress_window_seconds=30.0,
                  restore_resume_state=True, steady_state_statistic="max",
-                 stop_when_removed=None):
+                 stop_when_removed=None, li_interval=None,
+                 max_relaxation_time=None):
         """Run the simulation until ``t_end`` (or, if
         ``until_steady_state`` is True, until the dynamics settle).
+
+        ``li_interval`` switches on TIME-SCALE SEPARATION (see
+        ``IVPSolver.solve``): the mechanics is relaxed to
+        ``steady_state_statistic`` < ``quasi_static_threshold`` with lateral
+        inhibition frozen, then lateral inhibition is integrated for
+        ``li_interval`` on the relaxed geometry, and so on to ``t_end``, which
+        is then signalling time. It needs contact-dependent differentiation and
+        replaces ``quasi_static`` and ``until_steady_state``.
 
         ``stop_when_removed`` (face ``id`` values) instead ends the run as
         soon as none of those cells is left -- the ablation protocol; see
@@ -1344,7 +1353,31 @@ class InnerEarModel:
         # failures/rejections always at DEBUG (see topological_events.log_topo_event).
         self.sheet.verbose_log = verbose_log
         # manager.append(self.get_ablation_function(2))
-        if no_differentiation:
+        li_step = None
+        if li_interval is not None:
+            if no_differentiation or only_differentiation \
+                    or not contact_dependent_differentiation:
+                raise ValueError(
+                    "li_interval separates mechanics from contact-dependent "
+                    "lateral inhibition, so it needs both: not "
+                    "no_differentiation, not only_differentiation, and "
+                    "contact_dependent_differentiation")
+            if until_steady_state:
+                raise ValueError("a time-scale-separated run goes to t_end; "
+                                 "pass until_steady_state=False")
+            quasi_static = False
+            # One-shot (quasi_static=True: it does not re-append itself),
+            # called by the solver after every relaxation, never by the
+            # manager -- so the event queue the sidecar records is the
+            # mechanical one only.
+            _li_function = (self.lateral_inhibition_model
+                            .get_length_dependent_differentiation_function(
+                                dt=float(li_interval), quasi_static=True,
+                                atoh_by_repressor=atoh_by_repressor))
+
+            def li_step():
+                _li_function(self.sheet, manager)
+        elif no_differentiation:
             quasi_static = False
         else:
             if contact_dependent_differentiation:
@@ -1523,6 +1556,21 @@ class InnerEarModel:
                     "recorded before the sidecar existed have none.",
                     continue_from_time, sidecar)
 
+        # A time-scale-separated run writes the compact per-cycle record
+        # (cycle_record) beside its archive, every cycle: it is what the
+        # differentiation scoring reads, so the archive itself can be sparse.
+        # A resume keeps the record up to the resume frame and replaces the
+        # rest, exactly as the archive and the sidecar are truncated.
+        on_cycle = None
+        if li_interval is not None and history_file is not None:
+            import cycle_record
+            _writer = cycle_record.CycleWriter(
+                cycle_record.cycles_path(history_file),
+                resume_time=continue_from_time)
+
+            def on_cycle(t):
+                _writer.write(t, self)
+
         # Translate the differentiation flags into the solver's
         # steady-state check flags. ``only_differentiation`` means
         # there's no mechanical evolution to wait on (only LI must
@@ -1560,6 +1608,9 @@ class InnerEarModel:
             min_progress_rate=min_progress_rate,
             progress_window_seconds=progress_window_seconds,
             stop_when_removed=stop_when_removed,
+            li_interval=li_interval, li_step=li_step,
+            max_relaxation_time=max_relaxation_time,
+            on_cycle=on_cycle,
         )
         # fig, ax = plot_forces(self.sheet, geom, model, ['x', 'y'], 1)
         # plt.show()

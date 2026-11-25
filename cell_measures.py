@@ -174,9 +174,33 @@ def calc_contacts_for_time_point(history, save_name, cell_type='HC', neighbor_ty
     np.save("%s results %s with %s neighbors"%(save_name, cell_type, neighbor_type), res)
     return res
 
+def window_time_points(history, initial_time_point, window=None):
+    """The time stamps a differentiation count reads: from
+    ``initial_time_point`` to the end of the run, or -- with ``window`` -- to
+    ``initial_time_point + window``, the end of the experimental observation
+    period (48 h, see ``post_processing.DIFFERENTIATION_WINDOW``).
+
+    A window that does not fit in the run raises rather than quietly counting
+    over a shorter span: events over less time are fewer, and a short window
+    would read as a different differentiation rate, not as missing data."""
+    time_points = get_time_points(history)
+    time_points = time_points[time_points >= initial_time_point]
+    if time_points.size == 0:
+        raise ValueError("No time points at or after initial_time_point=%f" % initial_time_point)
+    if window is None:
+        return time_points
+    end = float(initial_time_point) + float(window)
+    tol = 1e-6 * max(1.0, abs(end))
+    if time_points[-1] < end - tol:
+        raise ValueError(
+            "the %g-unit window from t0=%g needs a frame at t=%g, but the run "
+            "ends at t=%g" % (window, initial_time_point, end, time_points[-1]))
+    return time_points[time_points <= end + tol]
+
+
 def calc_HC_neighbors_at_differentiation(history, initial_time_point=0,
                                          type_by='atoh_level', threshold=None,
-                                         HC_above_threshold=True):
+                                         HC_above_threshold=True, window=None):
     """Number of HC neighbors each final-frame hair cell had at the moment
     it differentiated.
 
@@ -211,6 +235,13 @@ def calc_HC_neighbors_at_differentiation(history, initial_time_point=0,
         Threshold on ``type_by``. Computed from the final frame when None.
     HC_above_threshold : bool
         If True a HC is ``value > threshold``; if False ``value < threshold``.
+    window : float, optional
+        Count only within ``[initial_time_point, initial_time_point +
+        window]``: the "final" frame is then the one at the END OF THE WINDOW,
+        so an event is a cell that was an SC at the window's start and is an
+        HC at its end, dated by its last upward crossing inside it. None keeps
+        the historical end, the run's last frame. See
+        :func:`window_time_points`.
 
     Returns
     -------
@@ -221,10 +252,7 @@ def calc_HC_neighbors_at_differentiation(history, initial_time_point=0,
         that frame and so has no recorded neighbor count — which cannot
         happen for a periodic sheet).
     """
-    time_points = get_time_points(history)
-    time_points = time_points[time_points >= initial_time_point]
-    if time_points.size == 0:
-        raise ValueError("No time points at or after initial_time_point=%f" % initial_time_point)
+    time_points = window_time_points(history, initial_time_point, window)
     last_time_point = time_points[-1]
 
     final_sheet = history.retrieve(last_time_point)
@@ -286,19 +314,20 @@ def calc_HC_neighbors_at_differentiation(history, initial_time_point=0,
 
 def calc_percentage_of_differentiating_by_initial_neighbors(
         history, initial_time, max_number_of_neighbors,
-        type_by='atoh_level', threshold=None, HC_above_threshold=True):
+        type_by='atoh_level', threshold=None, HC_above_threshold=True,
+        window=None):
     """For each initial HC-neighbor count ``n`` (0, 1, ..., ``max`` where
     ``max`` means *>= max*), the percentage of the support cells (SCs) that
     had ``n`` HC neighbors at ``initial_time`` and went on to differentiate
-    (became HCs by the final frame):
+    (became HCs by the final frame -- or, with ``window``, by the frame at
+    ``initial_time + window``; see :func:`window_time_points`):
 
         100 * #(differentiated SCs with n initial HC neighbors)
             / #(SCs with n initial HC neighbors at initial_time)
 
     Returns a 1D array of length ``max_number_of_neighbors + 1`` (NaN for a
     bin that has no SCs at ``initial_time``)."""
-    time_points = get_time_points(history)
-    last_time_point = time_points[time_points >= initial_time][-1]
+    last_time_point = window_time_points(history, initial_time, window)[-1]
 
     initial_sheet = history.retrieve(initial_time)
     initial_sheet.arrange_sheet_from_history()

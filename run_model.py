@@ -245,8 +245,13 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
                            steady_state_statistic="max",
                            hill_exponent=HILL_EXPONENT,
                            ablation_stop="steady",
-                           li_rates=(TAU_N, TAU_D, BETA)):
+                           li_rates=(TAU_N, TAU_D, BETA),
+                           li_interval=None, max_relaxation_time=None):
     """Build a SHORT, deterministic, collision-resistant results-folder name.
+
+    ``li_interval`` (time-scale separation) is a different coupling of the
+    same equations, so it gets its own readable tag (``_tss<interval>``) and
+    hash entry, and so does a relaxation cap; None keeps every older name.
 
     The previous scheme embedded the full ``initial_sheet_name`` verbatim::
 
@@ -379,6 +384,10 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
     # different folder.
     if ablated_cells and ablation_stop != "steady":
         canonical += "|ablstop=%s" % ablation_stop
+    if li_interval is not None:
+        canonical += "|tss=%.6g" % float(li_interval)
+        if max_relaxation_time is not None:
+            canonical += "|relaxcap=%.6g" % float(max_relaxation_time)
     digest = hashlib.md5(canonical.encode("utf-8")).hexdigest()[:10]
     name = "fit_gSC%.4f_gHC%.2f_aHC%.2f_ps%.2f" % (
         gammaSC, gammaHC_ratio, alphaHC_ratio, psigma,
@@ -410,6 +419,8 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
         name += "_l0r%.4g" % l0_ratio
     if int(hill_exponent) != HISTORICAL_HILL_EXPONENT:
         name += "_h%d" % int(hill_exponent)
+    if li_interval is not None:
+        name += "_tss%g" % float(li_interval)
     # Self-describing tag for the type-dependent shape index (HC/SC split).
     if hc_shape_index is not None or sc_shape_index is not None:
         name += "_p0hc%.2f_p0sc%.2f" % (
@@ -635,12 +646,28 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         restore_resume_state=True, preferred_area_per_cell=False,
         steady_state_statistic="max", hill_exponent=HILL_EXPONENT,
         ablation_stop="steady", tau_n=TAU_N, tau_d=TAU_D, beta=BETA,
-        fit_outputs_only=False):
+        fit_outputs_only=False, li_interval=None, max_relaxation_time=None):
     """Run a simulation; optionally resume an interrupted one OR
     fork a fresh one from a chosen snapshot of an existing archive.
 
     Parameters
     ----------
+    li_interval : float, optional
+        TIME-SCALE SEPARATION between mechanics and Notch signalling (see
+        ``IVPSolver.solve``). Each cycle relaxes the mechanics, lateral
+        inhibition frozen, until ``steady_state_statistic`` stays below
+        ``quasi_static_threshold`` (``"median"`` with 1e-3 is the mechanical
+        fit's criterion), then integrates lateral inhibition for
+        ``li_interval`` on the relaxed geometry. ``t_end`` is then SIGNALLING
+        time and the run always goes to it: ``end_on_steady_state`` is
+        ignored. ``save_interval`` must be a whole number of cycles (default:
+        every cycle). A folder made in the other mode, or at another interval,
+        is refused. None (the default) keeps the historical coupling, where
+        lateral inhibition is integrated over the mechanical time steps.
+    max_relaxation_time : float, optional
+        With ``li_interval``: the most MECHANICAL time one relaxation may take
+        before the cycle moves on regardless (logged as a warning, and counted
+        in the run's closing summary). None: no cap.
     continue_existing_run : bool, default False
         If True, the run named ``name`` is treated as a partially
         completed archive sitting in ``results/<name>/<name>.hf5``.
@@ -918,6 +945,7 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             steady_state_statistic=steady_state_statistic,
             hill_exponent=hill_exponent, ablation_stop=ablation_stop,
             li_rates=(tau_n, tau_d, beta),
+            li_interval=li_interval, max_relaxation_time=max_relaxation_time,
         )
     elif ablated_cells is not None and len(ablated_cells) > 0:
         # Caller supplied an explicit ``name`` AND an ablation list: keep the
@@ -1036,6 +1064,24 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
     if ablated_cells and ablation_stop == "removed":
         end_on_steady_state = False
     quasi_static = True
+    if li_interval is not None:
+        li_interval = float(li_interval)
+        if not li_interval > 0:
+            raise ValueError("li_interval must be positive, not %r" % (li_interval,))
+        if no_differentiation or only_differentiation:
+            raise ValueError("li_interval couples mechanics and lateral "
+                             "inhibition; it needs both to run")
+        if ablated_cells and ablation_stop == "removed":
+            raise ValueError("an ablation run with time-scale separation is "
+                             "not defined yet (the removal stop is a "
+                             "mechanical-time event)")
+        # Recorded as False so parameters.txt says what the run did: it goes
+        # to t_end, and the solver's quasi-static trigger is replaced by the
+        # relaxation before every cycle.
+        end_on_steady_state = False
+        quasi_static = False
+    elif max_relaxation_time is not None:
+        raise ValueError("max_relaxation_time only applies with li_interval")
     # quasi_static_threshold is now a run() parameter (default
     # _DEFAULT_QUASI_STATIC_THRESHOLD) so the mechanics fit can relax base and
     # ablation runs to different cutoffs; it is folded into the folder hash above.
@@ -1161,6 +1207,21 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                     "other's place. Pass tau_n/tau_d/beta matching that run, "
                     "or give this one another name."
                     % (results_dir, _local, _rec, _wanted))
+        # Time-scale separation likewise: hand-built names need not carry it,
+        # and a run made with the other coupling (or another interval) is a
+        # different model. A record WITHOUT the key predates the option, so it
+        # was made with the historical coupling.
+        if os.path.isfile(os.path.join(results_dir, "parameters.txt")):
+            _rec_li = _recorded_parameter(results_dir, "li_interval")
+            if (_rec_li is None) != (li_interval is None) or (
+                    _rec_li is not None
+                    and abs(float(_rec_li) - li_interval) > 1e-12):
+                raise ValueError(
+                    "%s was made with li_interval=%r, but this run asks for "
+                    "%r; the coupling of mechanics and lateral inhibition "
+                    "differs, so the two runs are different models and must "
+                    "not be reused, resumed or returned in each other's place."
+                    % (results_dir, _rec_li, li_interval))
         _recorded_l = _recorded_parameter(results_dir, "l")
         if _recorded_l is not None and int(_recorded_l) != hill_exponent:
             raise ValueError(
@@ -1192,15 +1253,30 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             # run is EXTENDED in place from its last frame: ``t_end`` is
             # CUMULATIVE on a resume, so only the missing span is simulated.
             # A run that did reach steady state is left alone whatever t_end is.
-            if (not end_on_steady_state or latest is None
+            # A time-scale-separated run has no steady state to reach: it is
+            # finished when it reaches t_end, and one asked for a LATER t_end
+            # is extended from its last (relaxed) frame -- the sidecar resumes
+            # it with that frame's lateral-inhibition step, so the extension
+            # continues the same trajectory.
+            if li_interval is not None:
+                if latest is None or float(t_end) <= float(latest) + 0.5 * li_interval:
+                    return name
+            elif (not end_on_steady_state or latest is None
                     or _reached_steady_state(results_dir)
                     or float(t_end) <= float(latest) + float(dt)):
                 return name
-            print("Existing run %s completed at t=%s WITHOUT reaching steady "
-                  "state; extending to t_end=%s." % (results_dir, latest, t_end))
+            print("Existing run %s completed at t=%s %s; extending to t_end=%s."
+                  % (results_dir, latest,
+                     "short of the requested end" if li_interval is not None
+                     else "WITHOUT reaching steady state", t_end))
             continue_existing_run = True
             initial_sheet_name = name
             continue_from_time = latest
+            if li_interval is not None:
+                # extend from a frame whose continuation is the original one
+                _resumable = _latest_resumable_time(results_dir)
+                if _resumable is not None:
+                    continue_from_time = _resumable
         elif status == "stalled" and not rerun_stalled_runs:
             raise RuntimeError(
                 "Existing run %s previously stalled (dt floor / fold / "
@@ -1216,14 +1292,28 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             os.mkdir(results_dir)
         # status == "interrupted": resume the run's OWN archive from its
         # latest snapshot. With nothing to resume from, start over.
-        elif latest is None:
-            print("No usable snapshot in %s; re-running from scratch." % results_dir)
-            shutil.rmtree(results_dir)
-            os.mkdir(results_dir)
         else:
-            continue_existing_run = True
-            initial_sheet_name = name
-            continue_from_time = latest
+            # A time-scale-separated run resumes only where its continuation
+            # is the ORIGINAL trajectory, so the finished run stays
+            # reproducible from its seed alone: the latest frame that has its
+            # resume state, else from scratch. (A process killed between the
+            # archive's append and the sidecar's leaves a last frame with no
+            # state, whose fresh-stream continuation no seed reproduces.)
+            if li_interval is not None and latest is not None:
+                resumable = _latest_resumable_time(results_dir)
+                if resumable is None or resumable < latest - 1e-9:
+                    print("Latest frame of %s (t=%s) has no resume state; "
+                          "resuming from t=%s instead." % (results_dir, latest,
+                                                           resumable))
+                latest = resumable
+            if latest is None:
+                print("No usable snapshot in %s; re-running from scratch." % results_dir)
+                shutil.rmtree(results_dir)
+                os.mkdir(results_dir)
+            else:
+                continue_existing_run = True
+                initial_sheet_name = name
+                continue_from_time = latest
     else:
         os.mkdir(results_dir)
 
@@ -1669,6 +1759,8 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                                  progress_window_seconds=progress_window_seconds,
                                  restore_resume_state=restore_resume_state,
                                  steady_state_statistic=steady_state_statistic,
+                                 li_interval=li_interval,
+                                 max_relaxation_time=max_relaxation_time,
                                  continue_from_time=(continue_from_time if continue_existing_run else None))
         # ``inner.save_notch_delta(...)`` USED to write a pickle
         # side-file with the final LI levels for the next run to
@@ -2170,6 +2262,27 @@ def _latest_archive_time(results_dir):
         return float(np.max(stamps))
     except Exception:
         return None
+
+
+def _latest_resumable_time(results_dir):
+    """The latest frame of ``<results_dir>/history.hf5`` that has a line in the
+    resume sidecar -- the latest frame a resume can continue EXACTLY from --
+    or None when no frame has one."""
+    import pandas as pd
+    import resume_state
+    path = os.path.join(results_dir, "history.hf5")
+    sidecar = resume_state.sidecar_path(path)
+    if not os.path.isfile(path) or not sidecar or not os.path.isfile(sidecar):
+        return None
+    try:
+        stamps = np.unique(pd.read_hdf(path, "face", columns=["time"])["time"].to_numpy())
+    except Exception:                                           # noqa: BLE001
+        return None
+    have = np.array([r["t"] for r in resume_state._iter_records(sidecar)], float)
+    for t in stamps[::-1]:
+        if have.size and np.min(np.abs(have - t)) <= 1e-9:
+            return float(t)
+    return None
 
 
 def _nearest_archive_time(archive_dir, requested):

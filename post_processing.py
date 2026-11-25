@@ -1797,24 +1797,67 @@ def _exp_neighbor_pair_percentages(cells_info, contact_matrix):
     return _neighbor_pair_percentages(is_HC, A)
 
 
-def _best_matching_frame_by_neighbor_pairs(history, target_hchc, target_hcsc,
-                                           type_by, threshold, HC_above_threshold=True):
-    """Sim time-point whose (HC:HC%, HC:SC%) neighbor-pair composition is closest
-    (least squared distance) to the experimental target. Returns (time, hchc%, hcsc%)."""
-    best = None
-    for t in get_time_points(history):
+#: The experimental observation period in simulation time units. The live
+#: imaging lasts 48 h, and the model's unit is 1/gamma_R with gamma_R = ln 2 /
+#: 0.85 h (the mean HES1/HES5 half-life, SI 2.4) = 0.816 / h = 2.27e-4 / s, so
+#: 48 h is 39.1 units (39.7 with the SI's rounded 2.3e-4). 40 is the value
+#: chosen (decided 2026-11-25). It is the same gamma_R that sets tau_N and
+#: tau_D, which is what makes the conversion consistent with the dynamics.
+DIFFERENTIATION_WINDOW = 40.0
+
+
+def _frame_match_table(history, target_hchc, target_hcsc, type_by, threshold,
+                       HC_above_threshold=True, sem=None, latest=None):
+    """Every frame's (time, HC:HC%, HC:SC%, J_initial), frames with no valid
+    composition dropped. J_initial is SI Eq. 33 when ``sem`` = (SEM_HC:HC,
+    SEM_HC:SC) of the experiments is given; None keeps the historical
+    unweighted squared distance."""
+    time_points = get_time_points(history)
+    if latest is not None:
+        time_points = time_points[time_points <= float(latest) + 1e-6 * max(1.0, abs(float(latest)))]
+    rows = []
+    for t in time_points:
         sheet = history.retrieve(t)
         sheet.arrange_sheet_from_history()
         hchc, hcsc, _ = _sim_neighbor_pair_percentages(
             sheet, type_by, threshold, HC_above_threshold)
         if np.isnan(hchc):
             continue
-        d = (hchc - target_hchc) ** 2 + (hcsc - target_hcsc) ** 2
-        if best is None or d < best[0]:
-            best = (d, float(t), hchc, hcsc)
-    if best is None:
+        if sem is None:
+            d = (hchc - target_hchc) ** 2 + (hcsc - target_hcsc) ** 2
+        else:
+            d = (((hchc - target_hchc) / sem[0]) ** 2
+                 + ((hcsc - target_hcsc) / sem[1]) ** 2)
+        rows.append((float(t), hchc, hcsc, d))
+    return np.array(rows, float).reshape(-1, 4)
+
+
+def _best_of_match_table(table, latest=None):
+    """(time, hchc%, hcsc%, J) of the best frame, frames after ``latest``
+    excluded. The FIRST of equal minima wins, as in the frame-by-frame scan."""
+    rows = table
+    if latest is not None:
+        rows = table[table[:, 0] <= float(latest) + 1e-6 * max(1.0, abs(float(latest)))]
+    if rows.shape[0] == 0:
         raise ValueError("no frame with a valid neighbor-pair composition")
-    return best[1], best[2], best[3]
+    k = int(np.argmin(rows[:, 3]))
+    return float(rows[k, 0]), float(rows[k, 1]), float(rows[k, 2]), float(rows[k, 3])
+
+
+def _best_matching_frame_by_neighbor_pairs(history, target_hchc, target_hcsc,
+                                           type_by, threshold, HC_above_threshold=True,
+                                           latest=None, sem=None):
+    """Sim time-point whose (HC:HC%, HC:SC%) neighbor-pair composition is closest
+    to the experimental target -- least squared distance, or SI Eq. 33 (each
+    term over its experimental SEM^2) when ``sem`` is given. Returns (time,
+    hchc%, hcsc%).
+
+    ``latest`` excludes frames after it -- the ones a following observation
+    window would not fit behind."""
+    table = _frame_match_table(history, target_hchc, target_hcsc, type_by,
+                               threshold, HC_above_threshold, sem=sem,
+                               latest=latest)
+    return _best_of_match_table(table)[:3]
 
 
 def _nsigma_and_chi2(sim_vals, exp_vals):
@@ -1848,10 +1891,35 @@ def full_model_run_names(experimental_stage, indices=None, n_arrays=10,
 
 def compare_full_model_differentiation_to_experiments(
         experimental_stage, model_names=None, type_by='delta_level',
-        threshold=0.355079, max_number_of_neighbors=2, model_groups=None):
+        threshold=0.355079, max_number_of_neighbors=2, model_groups=None,
+        window=None, t0_sem_weighted=False, history_loader=None):
     """Compare the FULL-model runs (``model_names``, default the 10 ``fullmodel_*``
     runs of the stage) to experiment via three differentiation scores, each an
-    n-sigma / chi^2 that POOLS the simulations and the experiments:
+    n-sigma / chi^2 that POOLS the simulations and the experiments.
+
+    ``window`` (e.g. :data:`DIFFERENTIATION_WINDOW`) matches the experiment's
+    observation period: each run's initial frame t0 is chosen only among
+    frames with t0 + window inside the run, and scores 2 and 3 count events
+    within [t0, t0 + window] rather than up to the run's last frame. None keeps
+    the historical end-of-run count. The chosen t0 of every run is returned
+    under ``"t0"``.
+
+    SELF-CONSISTENCY CHECK (with ``window``). Each run's t0 is ALSO chosen over
+    all its frames; ``"t0_check"`` holds, per run, both choices and their
+    J_initial. A run whose best match lies in the excluded tail (the
+    unrestricted t0 differs) is counted and named in the report: its score
+    is then that of a worse-matching frame.
+
+    ``t0_sem_weighted=True`` chooses t0 by SI Eq. 33 -- each squared deviation
+    over the experimental SEM^2 of its term -- instead of the historical
+    unweighted distance. The two SEMs differ (HC:HC 0.17 vs HC:SC 1.24 at P0),
+    so this reweights the two terms against each other and can move t0.
+
+    ``history_loader`` (default ``load_history_file``) reads one run by name;
+    pass ``cycle_record.load_cycle_history`` to score from a run's compact
+    per-cycle record instead of its archive.
+
+    The three scores:
 
       1. Neighbor-pair composition at the best-matching initial frame:
          chi^2(HC:HC%) + chi^2(HC:SC%)  (SC:SC% is complementary -> ignored).
@@ -1928,13 +1996,35 @@ def compare_full_model_differentiation_to_experiments(
     tgt_hchc = float(np.nanmean(e1_hchc)); tgt_hcsc = float(np.nanmean(e1_hcsc))
     s1_hchc, s1_hcsc, s2_p0, s2_p1, s3 = [], [], [], [], []
     o1, o2, o3 = [], [], []
+    t0_by_run, t0_check = {}, {}
+    loader = load_history_file if history_loader is None else history_loader
+    sem = None
+    if t0_sem_weighted:
+        sem = tuple(float(np.std(np.asarray(v, float), ddof=1) / np.sqrt(len(v)))
+                    for v in (e1_hchc, e1_hcsc))
     for name, g in zip(model_names, owner):
-        history = load_history_file(name)
-        t0, hchc, hcsc = _best_matching_frame_by_neighbor_pairs(
-            history, tgt_hchc, tgt_hcsc, type_by, threshold)
+        history = loader(name)
+        latest = None
+        if window is not None:
+            latest = float(np.max(get_time_points(history))) - float(window)
+            if latest < 0:
+                raise ValueError(
+                    "%s ends at t=%g, shorter than the %g-unit window"
+                    % (name, latest + float(window), window))
+        table = _frame_match_table(history, tgt_hchc, tgt_hcsc, type_by,
+                                   threshold, sem=sem)
+        t0, hchc, hcsc, j0 = _best_of_match_table(table, latest=latest)
+        t0_by_run[name] = t0
+        if window is not None:
+            t_all, _, _, j_all = _best_of_match_table(table)
+            t0_check[name] = {"t0": t0, "J_initial": j0,
+                              "t0_unrestricted": t_all,
+                              "J_initial_unrestricted": j_all,
+                              "consistent": abs(t_all - t0) <= 1e-9}
         s1_hchc.append(hchc); s1_hcsc.append(hcsc); o1.append(g)
         counts = calc_HC_neighbors_at_differentiation(
-            history, initial_time_point=t0, type_by=type_by, threshold=threshold)
+            history, initial_time_point=t0, type_by=type_by, threshold=threshold,
+            window=window)
         counts = np.asarray(counts, float); counts = counts[~np.isnan(counts)]
         if counts.size > 0:
             s2_p0.append(100.0 * np.mean(counts == 0))
@@ -1942,7 +2032,7 @@ def compare_full_model_differentiation_to_experiments(
             o2.append(g)
         s3.append(calc_percentage_of_differentiating_by_initial_neighbors(
             history, t0, max_number_of_neighbors=max_number_of_neighbors,
-            type_by=type_by, threshold=threshold))
+            type_by=type_by, threshold=threshold, window=window))
         o3.append(g)
     s1_hchc = _by_group(s1_hchc, o1); s1_hcsc = _by_group(s1_hcsc, o1)
     s2_p0 = _by_group(s2_p0, o2); s2_p1 = _by_group(s2_p1, o2)
@@ -1979,7 +2069,18 @@ def compare_full_model_differentiation_to_experiments(
     print("  SCORE 1 = %.3f    SCORE 2 = %.3f    SCORE 3 = %.3f    TOTAL = %.3f"
           % (sc1, sc2, sc3, total))
     print("=" * 80)
-    return {"score1": sc1, "score2": sc2, "score3": sc3, "total": total}
+    if window is not None:
+        off = sorted(n for n, c in t0_check.items() if not c["consistent"])
+        print("  t0 self-consistency: %d of %d run(s) have their best match "
+              "inside the %g-unit window's reach%s"
+              % (len(t0_check) - len(off), len(t0_check), window,
+                 "" if not off else "; NOT: " + ", ".join(
+                     "%s (t0 %g vs %g unrestricted)" % (
+                         n, t0_check[n]["t0"], t0_check[n]["t0_unrestricted"])
+                     for n in off)))
+    return {"score1": sc1, "score2": sc2, "score3": sc3, "total": total,
+            "t0": t0_by_run, "window": window, "t0_check": t0_check,
+            "t0_sem_weighted": bool(t0_sem_weighted)}
 
 
 def find_best_timepoint_for_random_arrays(model_names=None, indices=None,

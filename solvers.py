@@ -158,9 +158,41 @@ class IVPSolver(EulerSolver):
               steady_state_statistic="max",
               tolerate_unavoidable_folds=True,
               max_wall_seconds=None, min_progress_rate=None,
-              progress_window_seconds=30.0, stop_when_removed=None):
+              progress_window_seconds=30.0, stop_when_removed=None,
+              li_interval=None, li_step=None, max_relaxation_time=None,
+              on_cycle=None):
         """Solves the ODE from the current time to tf with ADAPTIVE dt
         and edge-crossing safety nets.
+
+        TIME-SCALE SEPARATION (``li_interval``). Mechanical relaxation takes
+        minutes and Notch signalling hours, so the hybrid model treats the
+        mechanics as instantaneous on the signalling time scale. With
+        ``li_interval`` set, the run is a sequence of cycles:
+
+          1. relax the mechanics, lateral inhibition frozen, until the
+             vertex-speed statistic (``steady_state_statistic``) has stayed
+             below ``quasi_static_threshold`` for ``steady_state_min_steps``
+             consecutive accepted steps -- the criterion the mechanical fit
+             relaxes its base run to;
+          2. record the frame (every ``save_interval`` of signalling time,
+             and always the last);
+          3. call ``li_step()``, which integrates the lateral-inhibition
+             equations over ``li_interval`` on the frozen, relaxed geometry
+             and updates each cell's mechanical parameters from its Delta.
+
+        The clock (``prev_t``, every frame's time stamp, ``tf``) is then
+        SIGNALLING time, ``k * li_interval`` after k cycles: the mechanical
+        time a relaxation takes does not advance it. Every recorded cycle
+        frame is therefore a relaxed tissue paired with the levels it
+        relaxed to, and the run always goes to ``tf`` (the steady-state
+        stop and the per-step quasi-static trigger do not apply).
+        ``max_relaxation_time`` caps one relaxation in mechanical time; a
+        cycle that reaches it logs a warning and moves on. The wall-clock
+        and progress guards measure MECHANICAL time in this mode, since a
+        crawling dt is a mechanical failure. ``on_cycle(t)``, when given, is
+        called on EVERY relaxed cycle, saved or not, just before its frame is
+        recorded and its lateral-inhibition step taken -- the hook the compact
+        per-cycle record (:mod:`cycle_record`) is written through.
 
         Each accepted iteration advances the sheet with a single explicit
         forward-Euler step (see the body for why this is exact for this
@@ -299,6 +331,34 @@ class IVPSolver(EulerSolver):
             raise ValueError(
                 "steady_state_statistic must be 'max' or 'median', not %r"
                 % (steady_state_statistic,))
+        tss = li_interval is not None
+        if tss:
+            li_interval = float(li_interval)
+            if not li_interval > 0:
+                raise ValueError("li_interval must be positive, not %r"
+                                 % (li_interval,))
+            if li_step is None:
+                raise ValueError("li_interval needs li_step, the callable "
+                                 "that integrates lateral inhibition over it")
+            if until_steady_state or quasi_static:
+                raise ValueError(
+                    "li_interval replaces both the steady-state stop and the "
+                    "quasi-static trigger: a time-scale-separated run goes to "
+                    "tf, and the mechanics is relaxed before every "
+                    "lateral-inhibition step anyway")
+            # Frames fall on the cycle grid, so the save interval must be a
+            # whole number of cycles.
+            if save_interval is None:
+                save_every_cycles = 1
+            else:
+                save_every_cycles = int(round(float(save_interval) / li_interval))
+                if (save_every_cycles < 1 or abs(save_every_cycles * li_interval
+                                                 - float(save_interval))
+                        > 1e-9 * max(1.0, float(save_interval))):
+                    raise ValueError(
+                        "save_interval %r is not a whole number of "
+                        "li_interval %r cycles" % (save_interval, li_interval))
+            save_interval = save_every_cycles * li_interval
         removal_ids = (None if stop_when_removed is None
                        else np.asarray(list(stop_when_removed), dtype=np.int64))
         if removal_ids is not None and "id" not in self.eptm.face_df.columns:
@@ -353,6 +413,27 @@ class IVPSolver(EulerSolver):
         # topology-changing step resets it to zero.
         steady_streak = 0
 
+        # Time-scale separation state. In this mode ``steady_streak`` counts
+        # the relaxation's consecutive steady steps (the steady-state stop it
+        # normally serves is off), so every rejected step already resets it.
+        #   tss_cycle       - cycles completed; the clock is tss_cycle*li_interval
+        #   tss_relax_t     - mechanical time spent in the current relaxation
+        #   tss_relax_steps - accepted steps in the current relaxation
+        #   tss_mech_t      - mechanical time over the whole run
+        #   tss_capped      - relaxations that hit max_relaxation_time
+        #   tss_li_pending  - 1 when the frame being recorded is RELAXED and
+        #                     its lateral-inhibition step has not run yet
+        tss_cycle = tss_relax_steps = tss_capped = 0
+        tss_relax_t = tss_mech_t = 0.0
+        tss_li_pending = 0
+        if tss:
+            tss_cycle = int(round(current_t / li_interval))
+            if abs(tss_cycle * li_interval - current_t) > 1e-9 * max(1.0, current_t):
+                raise ValueError(
+                    "a time-scale-separated run starts on its cycle grid: t=%r "
+                    "is not a multiple of li_interval %r"
+                    % (current_t, li_interval))
+
         # --- RESUME: continue the loop where the original run left off ---
         # Restored HERE, after the nominal arguments have fixed ``initial_dt``,
         # ``dt_min`` and the ratchet ceiling, so a resume inherits the adaptive
@@ -370,6 +451,12 @@ class IVPSolver(EulerSolver):
             steady_streak = int(_resumed.get("steady_streak", steady_streak))
             last_differentiation_t = float(
                 _resumed.get("last_differentiation_t", last_differentiation_t))
+            if tss:
+                tss_relax_t = float(_resumed.get("tss_relax_t", 0.0))
+                tss_relax_steps = int(_resumed.get("tss_relax_steps", 0))
+                tss_mech_t = float(_resumed.get("tss_mech_t", 0.0))
+                tss_capped = int(_resumed.get("tss_capped", 0))
+                tss_li_pending = int(_resumed.get("tss_li_pending", 0))
             self.eptm.settings["dt"] = dt
             log.info("resuming the solver loop at t=%g with dt=%g, "
                      "next save at %g, steady streak %d",
@@ -405,7 +492,30 @@ class IVPSolver(EulerSolver):
                 "steady_streak": int(steady_streak),
                 "last_differentiation_t": float(last_differentiation_t),
             }
+            if tss:
+                self._loop_state.update({
+                    "tss_relax_t": float(tss_relax_t),
+                    "tss_relax_steps": int(tss_relax_steps),
+                    "tss_mech_t": float(tss_mech_t),
+                    "tss_capped": int(tss_capped),
+                    "tss_li_pending": int(tss_li_pending),
+                })
             self._record_at(t, dt_now)
+
+        def _li_cycle():
+            """Integrate lateral inhibition over one interval and move the
+            clock to the next grid point. The clock is recomputed from the
+            cycle count, never accumulated, so it cannot drift off the grid."""
+            nonlocal tss_cycle, current_t, tss_li_pending
+            nonlocal tss_relax_t, tss_relax_steps, steady_streak
+            li_step()
+            tss_cycle += 1
+            current_t = tss_cycle * li_interval
+            self.prev_t = current_t
+            tss_li_pending = 0
+            tss_relax_t = 0.0
+            tss_relax_steps = 0
+            steady_streak = 0
 
         # Record the initial state.
         _record(current_t, dt)
@@ -430,14 +540,35 @@ class IVPSolver(EulerSolver):
         #                        second, measured over a sliding window; catches
         #                        "stuck at a tiny dt / progressing very slowly"
         #                        EARLY, before the full wall-clock budget.
+        #
+        # With time-scale separation the guards read MECHANICAL time: the
+        # signalling clock stands still during a relaxation, which is not a
+        # stall, while a dt pinned at its floor is one whichever clock says so.
+        def _progress_clock():
+            return tss_mech_t if tss else current_t
+
         _start_wall = time.monotonic()
         _progress_wall = _start_wall
-        _progress_sim = current_t
+        _progress_sim = _progress_clock()
 
         stopped_on_removal = False
-        pbar = tqdm(total=tf - current_t, unit="t", smoothing=0.05)
+        tss_done = False
+        _tss_eps = 1e-9 * li_interval if tss else 0.0
+        # A time-scale-separated resume from a cycle frame: the original run
+        # recorded the relaxed tissue and went straight on to its
+        # lateral-inhibition step, so the continuation does the same rather
+        # than relax an already relaxed tissue a second time. A frame already
+        # at tf is the finished run's last; there is nothing left to do.
+        if tss and tss_li_pending:
+            if current_t >= tf - _tss_eps:
+                tss_done = True
+            else:
+                log.info("resume: the frame at t=%g is relaxed; taking its "
+                         "lateral-inhibition step", current_t)
+                _li_cycle()
+        pbar = tqdm(total=max(tf - current_t, 0.0), unit="t", smoothing=0.05)
         try:
-            while current_t < tf:
+            while (tss and not tss_done) or (not tss and current_t < tf):
                 if max_wall_seconds is not None or min_progress_rate is not None:
                     _now = time.monotonic()
                     if (max_wall_seconds is not None
@@ -452,7 +583,7 @@ class IVPSolver(EulerSolver):
                             f"tf={tf:g}; stopping for worst-case scoring")
                     if (min_progress_rate is not None
                             and _now - _progress_wall >= progress_window_seconds):
-                        _rate = (current_t - _progress_sim) / (_now - _progress_wall)
+                        _rate = (_progress_clock() - _progress_sim) / (_now - _progress_wall)
                         if _rate < min_progress_rate:
                             log.warning("stopping at t=%g: progress %.3g sim-time/s "
                                         "over last %.0fs < floor %.3g", current_t,
@@ -464,7 +595,7 @@ class IVPSolver(EulerSolver):
                                 f"{_now - _progress_wall:.0f}s at t={current_t:g}; "
                                 f"stopping for worst-case scoring")
                         _progress_wall = _now
-                        _progress_sim = current_t
+                        _progress_sim = _progress_clock()
                 pos = self.current_pos
                 # Snapshot lateral-inhibition levels at the START of
                 # the iteration so the post-manager comparison sees
@@ -638,8 +769,15 @@ class IVPSolver(EulerSolver):
                     # Fall through and accept the step with the floored dt; the
                     # dt ratchet grows it back on subsequent calm steps.
 
-                # Step accepted.
-                current_t += dt
+                # Step accepted. With time-scale separation a mechanical step
+                # advances only the mechanical clocks; the signalling clock
+                # moves in whole cycles (_li_cycle).
+                if tss:
+                    tss_relax_t += dt
+                    tss_mech_t += dt
+                    tss_relax_steps += 1
+                else:
+                    current_t += dt
                 self.eptm.settings["dt"] = dt
                 self.prev_t = current_t
                 # New baseline (mechanics only — refreshed again after the
@@ -718,6 +856,53 @@ class IVPSolver(EulerSolver):
                     _record(current_t, dt)
                     stopped_on_removal = True
                     break
+
+                # --- Time-scale separation: relaxed? then one LI cycle ---
+                if tss:
+                    if steady_state_statistic == "median":
+                        relax_stat = float(np.median(np.linalg.norm(
+                            (new_pos - pos).reshape(-1, self.eptm.dim),
+                            axis=1))) / dt
+                    else:
+                        relax_stat = float(np.abs(new_pos - pos).max()) / dt
+                    if relax_stat < quasi_static_threshold:
+                        steady_streak += 1
+                    else:
+                        steady_streak = 0
+                    relaxed = steady_streak >= steady_state_min_steps
+                    capped = (not relaxed and max_relaxation_time is not None
+                              and tss_relax_t >= max_relaxation_time)
+                    if relaxed or capped:
+                        if capped:
+                            tss_capped += 1
+                            log.warning(
+                                "cycle %d (t=%g): relaxation reached its cap of "
+                                "%g mechanical time units with the %s vertex "
+                                "speed at %.3g (cutoff %g); taking the "
+                                "lateral-inhibition step anyway",
+                                tss_cycle, current_t, max_relaxation_time,
+                                steady_state_statistic, relax_stat,
+                                quasi_static_threshold)
+                        log.info("cycle %d: t=%g relaxed in %g mechanical time "
+                                 "(%d steps)%s", tss_cycle, current_t,
+                                 tss_relax_t, tss_relax_steps,
+                                 " [capped]" if capped else "")
+                        final = current_t >= tf - _tss_eps
+                        tss_li_pending = 1
+                        if on_cycle is not None:
+                            on_cycle(current_t)
+                        if final or tss_cycle % save_every_cycles == 0:
+                            _record(current_t, dt)
+                        if final:
+                            tss_done = True
+                            break
+                        _li_cycle()
+                    try:
+                        pbar.update(current_t - pbar.n)
+                    except Exception:
+                        pbar.disable = True
+                    dt = min(dt * dt_increase_factor, initial_dt)
+                    continue
 
                 # --- Steady-state stop ---
                 # Evaluated only when the caller opted in. Both
@@ -824,6 +1009,16 @@ class IVPSolver(EulerSolver):
                         "removal stop never fired", tf,
                         removal_ids[np.isin(removal_ids, self.eptm.face_df[
                             "id"].to_numpy(np.int64))].tolist())
+
+        if tss:
+            log.info("time-scale separation: %d lateral-inhibition cycle(s) of "
+                     "%g to t=%g, %g mechanical time in all, %d relaxation(s) "
+                     "capped", tss_cycle, li_interval, current_t, tss_mech_t,
+                     tss_capped)
+            if tss_done:
+                # The last cycle frame was recorded relaxed, at tf; recording
+                # again here would only rewrite it.
+                return
 
         # Make sure the final state is always recorded, even if it
         # doesn't land on a save boundary.
