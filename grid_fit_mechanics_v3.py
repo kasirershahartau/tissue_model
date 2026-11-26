@@ -59,10 +59,24 @@ the steady-state pattern and threshold chosen by the LI-only fit. Their
 selection criteria are still to be fixed (SI 7.5, step 1), so this script
 reads whatever is beside the arrays and REFUSES to run without them, rather
 than falling back to a random delta.
+
+WHERE EVERYTHING LANDS. The fit works in ONE directory: its own copy of the 20
+initial arrays (with the sidecars of extract_li_sidecars.py), every run folder,
+the records, grids, targets and scores. Run as a script on Windows it defaults
+to ``MECH_FIT_DIR`` (D:\\Kasirer\\model_results\\mechanical_parameters_fit);
+TISSUE_RESULTS_DIR, when set, wins -- that is how the Azure VM points it at its
+data disk. Imported as a module (tests, other scripts) nothing changes.
 """
 import argparse
 import json
 import os
+
+#: The mechanical fit's working directory (Windows workstation).
+MECH_FIT_DIR = r"D:\Kasirer\model_results\mechanical_parameters_fit"
+if __name__ == "__main__" and os.name == "nt":
+    # BEFORE history_io is imported: it reads the variable once, at import. Worker
+    # processes inherit it from this one.
+    os.environ.setdefault("TISSUE_RESULTS_DIR", MECH_FIT_DIR)
 
 import numpy as np
 
@@ -94,6 +108,15 @@ FINE_REFINEMENT = 4
 
 N_ABLATED = 4
 MIN_SEPARATION_HOPS = 5
+#: Choose the ablated HCs on the RELAXED frame the ablation forks from, not on
+#: the initial array: relaxation breaks HC-HC contacts, so the cells picked on
+#: the initial array for an HC neighbour had lost it (2026-11-26). The initial-
+#: array choice stays as the fallback and as the dry-run preview.
+CHOOSE_AFTER_RELAXATION = False
+#: The ablated cells are the same N_ABLATED well-separated cells at every grid
+#: point, chosen from ALL cells, HC or SC (user decision 2026-11-26), with no
+#: preference for HC neighbours.
+ABLATE_HCS_ONLY = False
 BASE_STATISTIC = "median"
 BASE_THRESHOLD = 1e-3            # median vertex speed, both stages
 ABLATION_STOP = "removed"
@@ -324,10 +347,13 @@ def ablation_targets(stage, initials, refresh=False):
         # threshold (which cells are HCs), the seed or the separation rule.
         if (rec is not None and abs(rec["threshold"] - threshold) < 1e-12
                 and rec.get("seed") == pattern_seed(initial)
-                and rec.get("min_separation") == MIN_SEPARATION_HOPS):
+                and rec.get("min_separation") == MIN_SEPARATION_HOPS
+                and rec.get("prefer_hc_neighbours") is False
+                and rec.get("hcs_only") is ABLATE_HCS_ONLY):
             continue
         ids, info = ablation_hcs_for_initial(initial, threshold, n=N_ABLATED,
-                                             min_separation=MIN_SEPARATION_HOPS)
+                                             min_separation=MIN_SEPARATION_HOPS,
+                                             hcs_only=ABLATE_HCS_ONLY)
         info["threshold"] = threshold
         known[initial] = info
         changed = True
@@ -347,9 +373,21 @@ def build_task(stage, initial, alpha_hc, gamma_sc, r_gamma, ids, threshold,
     return task if seeds is None else task + (dict(seeds),)
 
 
+def _ablated_spec(initial, ids):
+    """The task's ``ablated_cells``: the initial-array ids, plus (default) the
+    rule for choosing them again after relaxation."""
+    spec = {"ids": list(ids)}
+    if CHOOSE_AFTER_RELAXATION:
+        from ablation_targets import pattern_seed
+        spec["after_relaxation"] = {"n": N_ABLATED,
+                                    "min_separation": MIN_SEPARATION_HOPS,
+                                    "seed": pattern_seed(initial)}
+    return spec
+
+
 def _task_fields(stage, initial, alpha_hc, gamma_sc, r_gamma, ids, threshold):
     return (float(gamma_sc), float(r_gamma), float(alpha_hc), initial, stage,
-            {"ids": list(ids)}, -1, float(threshold), "delta_level",
+            _ablated_spec(initial, ids), -1, float(threshold), "delta_level",
             MAX_WALL_SECONDS, MIN_PROGRESS_RATE, PROGRESS_WINDOW_SECONDS,
             RERUN_STALLED, 0.0,
             BASE_THRESHOLD, BASE_THRESHOLD,   # the second is unused: removal stop
@@ -405,6 +443,7 @@ def record_from_terms(stage, key, params, initial, threshold, terms, task=None):
         "ablation_run": terms.get("ablation_run"),
         "ablated_ids": terms.get("ablated_ids"),
         "ablated_labels": terms.get("ablated_labels"),
+        "ablation_choice": terms.get("ablation_choice"),
         "base_seed": _recorded_seed(terms.get("base_run")),
         "ablation_seed": _recorded_seed(terms.get("ablation_run")),
         # Everything the scores are computed FROM, so any score -- or a
@@ -482,8 +521,10 @@ def simulate(stage, initials, grid, workers, dry_run=False):
                                    len(done)))
     for initial in initials:
         t = targets[initial]
-        print("   %-32s p_D=%.4f  ablate ids %s  (%d hops apart; HC/SC "
-              "neighbours %s)" % (initial, t["threshold"], t["ids"],
+        print("   %-32s p_D=%.4f  initial-array choice %s%s  (%d hops apart; "
+              "HC/SC neighbours %s)" % (initial, t["threshold"], t["ids"],
+                                        " [re-chosen after relaxation]"
+                                        if CHOOSE_AFTER_RELAXATION else "",
                                   t["min_separation_hops"],
                                   t["neighbours_hc_sc"]))
     if dry_run or not tasks:

@@ -7200,6 +7200,52 @@ class TestAblationTargets:
         assert all(h + s == 6 for h, s in counts.values())
         assert sum(h for h, _ in counts.values()) >= 1
 
+    def test_prefers_hcs_with_hc_neighbours(self):
+        """HCs with an HC neighbour are taken first (all four, when four
+        separated ones exist); prefer_hc_neighbours=False is the unbiased
+        choice and does not look at neighbours."""
+        from ablation_targets import choose_ablation_hcs, cell_adjacency
+        sheet = self._sheet()
+        adj = cell_adjacency(sheet)
+        labels = [int(c) for c in sheet.face_df.index]
+        delta = np.zeros(sheet.Nf)
+        pos = {c: i for i, c in enumerate(labels)}
+        for c in labels[::5]:                       # many isolated-ish HCs
+            delta[pos[c]] = 1.0
+        for c in labels[2::17]:                     # and a few HC pairs
+            delta[pos[c]] = 1.0
+            delta[pos[sorted(adj[c])[0]]] = 1.0
+        is_hc = {c: delta[pos[c]] > 0.5 for c in labels}
+        has_nb = {c: any(is_hc[g] for g in adj[c]) for c in labels}
+        assert sum(is_hc[c] and has_nb[c] for c in labels) >= 8
+        for seed in range(5):
+            _, info = choose_ablation_hcs(sheet, delta, 0.5, min_separation=2,
+                                          seed=seed, prefer_hc_neighbours=True)
+            assert info["prefer_hc_neighbours"] is True
+            assert all(has_nb[c] for c in info["labels"]), info["neighbours_hc_sc"]
+            assert all(h >= 1 for h, _ in info["neighbours_hc_sc"])
+        # the unbiased choice is a valid call and says so
+        picks = [choose_ablation_hcs(sheet, delta, 0.5, min_separation=2, seed=s,
+                                     prefer_hc_neighbours=False)[1]
+                 for s in range(10)]
+        assert all(i["prefer_hc_neighbours"] is False and
+                   i["n_candidates_with_hc_neighbour"] == 0 for i in picks)
+
+    def test_any_cell_can_be_chosen_when_hcs_only_is_off(self):
+        """hcs_only=False: every live cell is a candidate, so even a tissue
+        with 3 HCs yields 4 separated cells, deterministically per seed."""
+        from ablation_targets import choose_ablation_hcs
+        sheet = self._sheet()
+        delta = np.zeros(sheet.Nf)
+        delta[:3] = 1.0                       # only three HCs at all
+        ids, info = choose_ablation_hcs(sheet, delta, 0.5, min_separation=3,
+                                        seed=7, hcs_only=False)
+        ids2, _ = choose_ablation_hcs(sheet, delta, 0.5, min_separation=3,
+                                      seed=7, hcs_only=False)
+        assert ids == ids2 and len(ids) == 4 and info["hcs_only"] is False
+        assert info["prefer_hc_neighbours"] is False
+        assert info["min_separation_hops"] >= 3
+
     def test_initial_array_cells_are_named_as_the_runs_name_them(
             self, tmp_path, monkeypatch):
         """InnerEarModel re-bases ``id`` to the row label, and many initial

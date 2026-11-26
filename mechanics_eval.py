@@ -214,6 +214,7 @@ def _evaluate_mechanics_for_sheet(args):
 
         ablation_kwargs = {}
         ablation_ids = None
+        ablation_choice = None
         if isinstance(ablated_cells, dict):
             # Cells given by their persistent ``id`` (ablation_targets chooses
             # them once per pattern). The ablation run takes LABELS of the
@@ -222,10 +223,41 @@ def _evaluate_mechanics_for_sheet(args):
             from ablation_targets import labels_for_ids
             from post_processing import load_history_file
             ablation_ids = [int(i) for i in ablated_cells["ids"]]
+            _spec = ablated_cells.get("after_relaxation")
             _h = load_history_file(base_name)
             _last = _h.retrieve(float(max(_h.time_stamps)))
             _last.arrange_sheet_from_history()
-            ablated_cells, _gone = labels_for_ids(_last.face_df, ablation_ids)
+            ablation_choice = "initial"
+            if _spec:
+                # CHOOSE AFTER RELAXATION. Relaxing the mechanics breaks HC-HC
+                # contacts, so cells picked on the initial array for their HC
+                # neighbour can have lost it by the time they are ablated, and
+                # the ablation ratio is then undefined. Pick them on the frame
+                # the ablation forks from, HCs with an HC neighbour first, by
+                # the same seeded rule as on the initial array.
+                from ablation_targets import choose_ablation_hcs
+                try:
+                    _ids, _info = choose_ablation_hcs(
+                        _last, _last.face_df["delta_level"].to_numpy(float),
+                        fix_threshold, n=int(_spec["n"]),
+                        min_separation=int(_spec["min_separation"]),
+                        seed=int(_spec["seed"]))
+                    ablation_ids = [int(i) for i in _ids]
+                    ablated_cells = [int(c) for c in _info["labels"]]
+                    _gone = []
+                    ablation_choice = "relaxed"
+                    print("[mechanics] %s: ablating %s chosen after relaxation "
+                          "(HC/SC neighbours %s)"
+                          % (model_name, ablated_cells, _info["neighbours_hc_sc"]),
+                          flush=True)
+                except ValueError as exc:
+                    print("[mechanics] %s: no cells could be chosen after "
+                          "relaxation (%s); using the initial-array choice"
+                          % (model_name, exc), flush=True)
+                    ablated_cells, _gone = labels_for_ids(_last.face_df,
+                                                          ablation_ids)
+            else:
+                ablated_cells, _gone = labels_for_ids(_last.face_df, ablation_ids)
             if _gone:
                 print("[mechanics] %s: ablation target id(s) %s left during the "
                       "base run; ablating the other %d"
@@ -283,6 +315,7 @@ def _evaluate_mechanics_for_sheet(args):
         # The labels the ablation was ASKED for, even when its run failed and
         # nothing was extracted from it (as before this was factored out).
         terms["ablated_labels"] = [int(c) for c in (ablated_cells or [])]
+        terms["ablation_choice"] = ablation_choice
         print("[mechanics] DONE   %s  %s"
               % (model_name, "  ".join(
                   "%s n=%d" % (t, 0 if terms.get(t) is None else len(terms[t]))

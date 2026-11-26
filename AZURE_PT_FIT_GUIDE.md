@@ -41,7 +41,8 @@ files; never edit the code on the VM while a pass runs.
 ## 1. Inputs that must exist before you rent anything
 
 1. **The mechanical fit's result**, as a JSON `{stage: {alphaHC, gammaSC, R_gamma}}`
-   from the best (E17.5, P0) pair in `grid_fit_mechanics_v3_scores.json`. A0 is
+   from the best (E17.5, P0) pair in `grid_fit_mechanics_v3_scores.json`
+   (in `D:\Kasirer\model_results\mechanical_parameters_fit`). A0 is
    per cell, so it is not in the file. Layout (the numbers are the v2
    placeholders, **not** the answer):
 

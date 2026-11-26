@@ -9,6 +9,14 @@ It replaces the old `AZURE_GUIDE.md`. The pT fit has its own guide,
 blocks are bash on the VM. In `cmd` typed at the prompt, loop variables are
 `%d`; inside a `.bat` file they must be `%%d`.
 
+**One directory for everything.** All mechanical-fit data lives in
+`D:\Kasirer\model_results\mechanical_parameters_fit` locally and in
+`/data/mechanical_parameters_fit` on the VM: its own copy of the 20 initial
+arrays with their LI sidecars, every run folder, the records, grids, targets,
+scores and logs. `grid_fit_mechanics_v3.py` run on Windows uses the local
+directory by default; on the VM `TISSUE_RESULTS_DIR` points at the other (§3.4).
+The originals in `D:\Kasirer\model_results` are not used and not modified.
+
 **Never**
 - upload or commit `SimulationsVM_key.pem`;
 - commit csv/xlsx files;
@@ -35,15 +43,28 @@ Every simulation is independent, so this fit uses every core you rent
 
 ### 1.1 The LI patterns must exist
 
-Each of the 20 `initial_array_<rank>_for_{E17,P0}` folders needs
-`notch_levels.npy`, `delta_levels.npy`, `repressor_levels.npy` and
-`threshold.npy` (p_D), from Michal's LI-only fit on **these** extracts at Hill
-exponent 5. The driver exits rather than fall back to a random delta.
+Each of the 20 `initial_array_<rank>_for_{E17,P0}` folders in the fit
+directory needs `notch_levels.npy`, `delta_levels.npy`, `repressor_levels.npy`
+and `threshold.npy` (p_D), from Michal's LI-only fit on **these** extracts at
+Hill exponent 5. The driver exits rather than fall back to a random delta.
+
+They come from `best_repeat_per_morphology.json` in the fit directory
+(one record per morphology: the best repeat's final N, D, R levels and its
+threshold). Done on 2026-11-26:
+
+```bat
+rem copy the 20 arrays into the fit directory (once), then:
+python extract_li_sidecars.py            rem checks lengths and unique_id; writes nothing
+python extract_li_sidecars.py --write    rem writes the 80 files and li_sidecars_manifest.json
+```
+
+pS and pR differ per morphology; they are recorded in the manifest and are not
+used by the mechanical fit.
 
 [LOCAL] This prints nothing when all 80 files are present:
 
 ```bat
-for /d %d in (D:\Kasirer\model_results\initial_array_*_for_*) do @for %f in (notch_levels.npy delta_levels.npy repressor_levels.npy threshold.npy) do @if not exist "%d\%f" echo MISSING %d\%f
+for /d %d in (D:\Kasirer\model_results\mechanical_parameters_fit\initial_array_*_for_*) do @for %f in (notch_levels.npy delta_levels.npy repressor_levels.npy threshold.npy) do @if not exist "%d\%f" echo MISSING %d\%f
 ```
 
 Do not go further until it is silent.
@@ -119,10 +140,10 @@ lsblk                                # the 512 GiB disk; usually /dev/sdc
 sudo mkfs.ext4 -F /dev/sdc           # use the name lsblk showed
 sudo mkdir -p /data && sudo mount /dev/sdc /data
 sudo chown -R azureuser:azureuser /data
-mkdir -p /data/results               # AFTER the mount, or the mount hides it
+mkdir -p /data/mechanical_parameters_fit               # AFTER the mount, or the mount hides it
 echo "UUID=$(sudo blkid -s UUID -o value /dev/sdc) /data ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
 df -h /data                          # ~500G available
-ls -ld /data/results                 # owned by azureuser
+ls -ld /data/mechanical_parameters_fit                 # owned by azureuser
 ```
 
 ### 3.2 Tools and the conda environment
@@ -177,7 +198,7 @@ an `export` typed elsewhere.
 cat >> ~/.bashrc <<'EOF'
 source ~/miniconda/etc/profile.d/conda.sh
 export PYTHONPATH="$HOME/tissue_model:$HOME/tissue_model/tyssue/src"
-export TISSUE_RESULTS_DIR=/data/results
+export TISSUE_RESULTS_DIR=/data/mechanical_parameters_fit
 export EXPERIMENTAL_DATA_DIR=$HOME/experimental
 export MPLBACKEND=Agg
 EOF
@@ -185,8 +206,9 @@ source ~/.bashrc
 grep -c TISSUE_RESULTS_DIR ~/.bashrc     # must print 1
 ```
 
-Without `TISSUE_RESULTS_DIR` the fit writes into a relative folder literally
-named `D:\kasirer\model_results` on the OS disk.
+Without `TISSUE_RESULTS_DIR` on Linux the fit writes into a relative folder
+literally named `D:\kasirer\model_results` on the OS disk. (On Windows the
+script defaults to the local fit directory.)
 
 ### 3.5 Azure CLI on the VM, for the self-deallocation
 
@@ -202,8 +224,8 @@ If the last command is refused, the role assignment in §2 is missing.
 
 ```bat
 rem the 20 arrays WITH their LI files (~0.2 GB); cmd does not expand wildcards for scp
-for /d %d in (D:\Kasirer\model_results\initial_array_*_for_E17) do scp -r "%d" azureuser@%IP%:/data/results/
-for /d %d in (D:\Kasirer\model_results\initial_array_*_for_P0) do scp -r "%d" azureuser@%IP%:/data/results/
+for /d %d in (D:\Kasirer\model_results\mechanical_parameters_fit\initial_array_*_for_E17) do scp -r "%d" azureuser@%IP%:/data/mechanical_parameters_fit/
+for /d %d in (D:\Kasirer\model_results\mechanical_parameters_fit\initial_array_*_for_P0) do scp -r "%d" azureuser@%IP%:/data/mechanical_parameters_fit/
 
 rem the experimental data (0.9 GB)
 scp -r "C:\Users\Kasirer\Phd\mouse_ear_project\papers\Dynamic lateral inhibition in the utricle\Experimental Data" azureuser@%IP%:~/experimental
@@ -216,8 +238,8 @@ scp "C:\Users\Kasirer\Phd\mouse_ear_project\papers\Dynamic lateral inhibition in
 Confirm, on the VM:
 
 ```bash
-ls -d /data/results/initial_array_*_for_* | wc -l                                  # 20
-ls /data/results/initial_array_*_for_*/{notch_levels,delta_levels,repressor_levels,threshold}.npy | wc -l   # 80
+ls -d /data/mechanical_parameters_fit/initial_array_*_for_* | wc -l                                  # 20
+ls /data/mechanical_parameters_fit/initial_array_*_for_*/{notch_levels,delta_levels,repressor_levels,threshold}.npy | wc -l   # 80
 ls ~/experimental | head
 ```
 
@@ -277,17 +299,20 @@ It checks every pattern's sidecars and p_D, then prints, per stage:
 λ_exp (0.9249 for E17.5, 0.9219 for P0); the 25 per-pair Γ̄_SC values; a line
 `125 grid point(s) x 10 pattern(s); 1250 simulation(s) to run, 0 already
 recorded`; and for each pattern its p_D, the 4 ablated ids, their hop
-separation (≥ 5) and their HC/SC neighbour counts. If a stage's ablated HCs
-have almost no HC neighbours, the ablation ratio rests on very few cells.
+separation (≥ 5) and their HC/SC neighbour counts. The ablated HCs are taken from those
+with at least one HC neighbour when four well-separated ones exist
+(`prefer_hc_neighbours`), so nearly every count should be ≥ 1. A pattern with
+few such HCs (P0 array 2 has only 2) still gets cells with none, and the
+ablation ratio then rests on few cells.
 
 **(e) One real simulation, end to end** (~10–15 min)
 
 ```bash
 python -u grid_fit_mechanics_v3.py --stage E17.5 --initials initial_array_0_for_E17 \
     --alpha-hc 4 --r-gamma 4 --gamma-sc 0.01 --tag _smoke --workers 1
-python -c "import json; r=json.loads(open('/data/results/grid_fit_mechanics_v3_E17.5_smoke.jsonl').readline()); print({k: r.get(k) for k in ('failed','ablated_removed','roundness_ratio','ablation_ratio','lambda_squared','stress','base_seed','ablation_seed')})"
-du -sh /data/results/fit_*            # 2 folders, ~10 MB each
-rm /data/results/grid_fit_mechanics_v3_*_smoke*
+python -c "import json; r=json.loads(open('/data/mechanical_parameters_fit/grid_fit_mechanics_v3_E17.5_smoke.jsonl').readline()); print({k: r.get(k) for k in ('failed','ablated_removed','roundness_ratio','ablation_ratio','lambda_squared','stress','base_seed','ablation_seed')})"
+du -sh /data/mechanical_parameters_fit/fit_*            # 2 folders, ~10 MB each
+rm /data/mechanical_parameters_fit/grid_fit_mechanics_v3_*_smoke*
 ```
 
 Must show `failed: False`, `ablated_removed: True`, finite observables and both
@@ -338,7 +363,7 @@ reach steady state, not a setup problem.
 tmux new -s mechfit
 source ~/miniconda/etc/profile.d/conda.sh; conda activate tyssue; cd ~/tissue_model
 echo "$PYTHONPATH" && echo "$TISSUE_RESULTS_DIR" && echo "$EXPERIMENTAL_DATA_DIR"
-cp ~/tissue_model/CODE_COMMIT /data/results/       # travels with the records
+cp ~/tissue_model/CODE_COMMIT /data/mechanical_parameters_fit/       # travels with the records
 
 { python -u grid_fit_mechanics_v3.py --workers 46 \
   && python -u grid_fit_mechanics_v3.py --score-only \
@@ -364,7 +389,7 @@ second one.
 **Watch it**, from a second shell:
 
 ```bash
-wc -l /data/results/grid_fit_mechanics_v3_E17.5.jsonl /data/results/grid_fit_mechanics_v3_P0.jsonl
+wc -l /data/mechanical_parameters_fit/grid_fit_mechanics_v3_E17.5.jsonl /data/mechanical_parameters_fit/grid_fit_mechanics_v3_P0.jsonl
 grep -c 'FAILED$' /data/mech_fit_v3.log
 df -h /data ; free -g
 ```
@@ -393,7 +418,7 @@ the score is computed from, so (a) is enough for the score as defined.
 ### 9.1 Package (VM)
 
 ```bash
-cd /data/results
+cd /data/mechanical_parameters_fit
 python - <<'EOF'
 import glob, json, os
 runs = set()
@@ -420,7 +445,7 @@ free allowance (check your region), and the transfer takes hours, so use a
 window you can leave open. D: has ~1.1 TB free.
 
 ```bat
-set L=D:\kasirer\model_results\mech_fit_v3_vm
+set L=D:\Kasirer\model_results\mechanical_parameters_fit
 mkdir "%L%"
 scp azureuser@%IP%:/data/mech_fit_v3.sha256 "%L%"
 scp azureuser@%IP%:/data/mech_fit_v3_records.tar "%L%"
@@ -438,7 +463,9 @@ tar -xf "%L%\mech_fit_v3_runs.tar" -C "%L%"
 del "%L%\mech_fit_v3_records.tar" "%L%\mech_fit_v3_runs.tar"
 ```
 
-Use a sub-folder so nothing local is overwritten, and never end a `cmd` path
+The archives unpack into the fit directory itself. The records overwrite the
+local grid, target and score files of the same names (a local `--dry-run`
+writes them); the real run's copies are the ones to keep. Never end a `cmd` path
 with a backslash before a quote (`\"` is read as an escaped quote).
 
 ### 9.3 Re-score from the records (LOCAL)
@@ -446,8 +473,8 @@ with a backslash before a quote (`\"` is read as an escaped quote).
 From the `tissue_model` folder, checked out at the commit in `CODE_COMMIT`:
 
 ```bat
-set L=D:\kasirer\model_results\mech_fit_v3_vm
-set TISSUE_RESULTS_DIR=%L%
+set L=D:\Kasirer\model_results\mechanical_parameters_fit
+set TISSUE_RESULTS_DIR=%L%     rem optional: the script defaults to this directory on Windows
 set PYTHONPATH=%CD%;%CD%\tyssue\src
 set MPLBACKEND=Agg
 copy "%L%\grid_fit_mechanics_v3_scores.json" "%L%\scores_from_vm.json"
@@ -486,19 +513,19 @@ been tested.
 [VM]
 
 ```bash
-mkdir -p /data/replay
-for d in /data/results/initial_array_*_for_*; do ln -s "$d" /data/replay/; done
+mkdir -p /data/mechanical_parameters_fit/replay
+for d in /data/mechanical_parameters_fit/initial_array_*_for_*; do ln -s "$d" /data/mechanical_parameters_fit/replay/; done
 # the point key of each stage's best pair
-python -c "import json; p=json.load(open('/data/results/grid_fit_mechanics_v3_scores.json'))['ranked_pairs'][0]; print(p['E17.5']); print(p['P0'])"
+python -c "import json; p=json.load(open('/data/mechanical_parameters_fit/grid_fit_mechanics_v3_scores.json'))['ranked_pairs'][0]; print(p['E17.5']); print(p['P0'])"
 # one simulation (~10 min); copy the key exactly, it is matched as a string
-TISSUE_RESULTS_DIR=/data/replay python -u grid_fit_mechanics_v3.py \
+TISSUE_RESULTS_DIR=/data/mechanical_parameters_fit/replay python -u grid_fit_mechanics_v3.py \
     --replay "aHC=4.0000|gSC=0.01234|Rg=6.0000" --stage E17.5 \
-    --initial initial_array_3_for_E17 --from /data/results
+    --initial initial_array_3_for_E17 --from /data/mechanical_parameters_fit
 ```
 
 (The key above is an example.) To replay the same simulation again, first
 delete its two folders (`base_run`, `ablation_run` in the record) from
-`/data/replay`.
+`/data/mechanical_parameters_fit/replay`.
 
 ## 10. The deliverable for the pT fit
 
@@ -529,6 +556,6 @@ The 512 GiB disk bills until `az group delete`, whether or not the VM runs.
 | `ModuleNotFoundError` (vispy, tqdm, ...) | A package is missing from the env (§3.2); `conda install -n tyssue -c conda-forge <name>`. |
 | Conda hangs solving | `conda config --set solver libmamba`; kill a stuck solve with `pkill -f "conda.*install"`. |
 | Run died `not in index` or with an empty face | Known topology fragility at stiff corners. It is recorded as `FAILED`; many failures at one point mean that corner cannot reach steady state. |
-| `scp: realpath /data/results/: No such file` | `/data/results` was created before the mount. Redo §3.1 after mounting. |
+| `scp: realpath /data/mechanical_parameters_fit/: No such file` | `/data/mechanical_parameters_fit` was created before the mount. Redo §3.1 after mounting. |
 | VM gone mid-run | `az vm start -g Simulations -n MechFitVM` and rerun §8's command. |
 | Disk filling | `df -h /data`; expect ~100 GB in total. If it is far above that, stop and look before it fills 512 GiB. |

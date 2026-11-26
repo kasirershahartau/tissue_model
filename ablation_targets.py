@@ -29,11 +29,25 @@ always yields the same cells.
 HC NEIGHBOURS. An ablated HC usually has few or no HC neighbours: in the
 experiment 6 of the 56 cells around the E17.5 ablations were HCs (one of the
 three ablations had none, and that repeat is dropped from the HC/SC ratio),
-and 15 of 88 at P0. The cells are NOT chosen to have HC neighbours -- that
-would bias the sample towards HC clusters, unlike the experiment -- so a
-simulation can likewise end up with none, and its ratio is then undefined and
-dropped, exactly as the experimental repeat is. :func:`neighbour_counts`
-reports how many each choice has.
+and 15 of 88 at P0. The ablation ratio is the HC/SC comparison among the
+ablated cell's neighbours, so a cell with no HC neighbour contributes nothing
+to it; with the patterns' sparse HCs a random choice left most of the four
+cells empty-handed (2026-11-26: 0 HC neighbours for 33 of 40 cells on the E17.5
+patterns), so the ratio rested on a handful of cells. HCs WITH at least one HC
+neighbour are therefore PRIORITISED (``prefer_hc_neighbours``, the default):
+all four are taken from them when four well-separated ones exist, and
+otherwise as many as the separation allows, the rest from the other HCs. This
+over-represents HC clusters relative to the experiment, which did not select
+for them. IT IS OFF (the default) for the mechanical fit: relaxation breaks
+HC-HC contacts, so cells picked for an HC neighbour had lost it by the fork,
+and choosing again after relaxation found none at R_gamma >= 4 either
+(2026-11-26). ``hcs_only=False`` makes every live cell a candidate, HC or SC
+(what the fit uses), which also makes an ablated cell's neighbours include
+HCs far more often. That stays close to the experiment: aiming at one HC
+often removes some neighbouring SCs too (the experimenter's account,
+2026-11-26). A
+simulation can still end up with none, and its ratio is then undefined and
+dropped. :func:`neighbour_counts` reports how many each choice has.
 """
 from collections import deque
 
@@ -80,9 +94,14 @@ def pattern_seed(name):
     return int(zlib.crc32(str(name).encode("utf-8")))
 
 
-def choose_well_separated(adj, candidates, n=4, min_separation=5, seed=0):
+def choose_well_separated(adj, candidates, n=4, min_separation=5, seed=0,
+                          preferred=()):
     """``n`` labels from ``candidates``, pairwise at least ``min_separation``
     contact hops apart, taken greedily in a random order fixed by ``seed``.
+
+    ``preferred`` (a subset of ``candidates``) is tried first: all ``n`` from
+    it if that is possible, else as many as the separation allows, then the
+    rest. Empty (the default) is the unbiased choice.
 
     3 hops is the least that keeps the chosen cells' neighbour rings disjoint
     and not touching; the default 5 also keeps the rings' own neighbours
@@ -95,9 +114,28 @@ def choose_well_separated(adj, candidates, n=4, min_separation=5, seed=0):
         raise ValueError("only %d candidate cell(s), %d needed"
                          % (len(candidates), n))
     rng = np.random.default_rng(seed)
+    preferred = sorted(int(c) for c in preferred if int(c) in set(candidates))
+    others = [c for c in candidates if c not in set(preferred)]
+
+    def order():
+        # preferred cells first, each group in its own seeded random order
+        return ([int(c) for c in rng.permutation(preferred)] if preferred else [])             + [int(c) for c in rng.permutation(others)]
+
+    if len(preferred) >= n:
+        # all n from the preferred set, when that is possible
+        for _attempt in range(100):
+            chosen, hops = [], {}
+            for c in rng.permutation(preferred):
+                c = int(c)
+                if all(hops[s].get(c, len(adj) + 1) >= min_separation
+                       for s in chosen):
+                    chosen.append(c)
+                    hops[c] = _hops_from(adj, c)
+                    if len(chosen) == n:
+                        return sorted(chosen)
     for _attempt in range(100):
         chosen, hops = [], {}
-        for c in rng.permutation(candidates):
+        for c in order():
             c = int(c)
             if all(hops[s].get(c, len(adj) + 1) >= min_separation
                    for s in chosen):
@@ -117,7 +155,7 @@ def neighbour_counts(adj, chosen, is_hc):
 
 
 def choose_ablation_hcs(sheet, delta, threshold, n=4, min_separation=5,
-                        seed=0):
+                        seed=0, prefer_hc_neighbours=False, hcs_only=True):
     """The ``id`` values of ``n`` well-separated HCs of one pattern.
 
     ``sheet`` is the pattern's initial array; ``delta`` is one delta level
@@ -140,9 +178,16 @@ def choose_ablation_hcs(sheet, delta, threshold, n=4, min_separation=5,
     alive = (face_df["type"].to_numpy() != -1 if "type" in face_df.columns
              else np.ones(len(face_df), bool))
     adj = cell_adjacency(sheet)
-    chosen = choose_well_separated(adj, labels[hc & alive], n=n,
-                                   min_separation=min_separation, seed=seed)
     is_hc = dict(zip(labels.tolist(), hc.tolist()))
+    # hcs_only=False (the mechanical fit, 2026-11-26): ANY live cell, HC or SC,
+    # is a candidate -- the same n well-separated cells at every grid point.
+    candidates = labels[(hc if hcs_only else np.ones_like(hc)) & alive]
+    preferred = ([int(c) for c in candidates
+                  if any(is_hc[g] for g in adj[int(c)])]
+                 if prefer_hc_neighbours else [])
+    chosen = choose_well_separated(adj, candidates, n=n,
+                                   min_separation=min_separation, seed=seed,
+                                   preferred=preferred)
     hops = [_hops_from(adj, a).get(b) for i, a in enumerate(chosen)
             for b in chosen[i + 1:]]
     ids = [int(face_df.at[c, "id"]) for c in chosen]
@@ -150,6 +195,9 @@ def choose_ablation_hcs(sheet, delta, threshold, n=4, min_separation=5,
                  "min_separation": int(min_separation),
                  "min_separation_hops": int(min(hops)),
                  "neighbours_hc_sc": neighbour_counts(adj, chosen, is_hc),
+                 "prefer_hc_neighbours": bool(prefer_hc_neighbours),
+                 "hcs_only": bool(hcs_only),
+                 "n_candidates_with_hc_neighbour": len(preferred),
                  "n_hc": int(hc.sum()), "n_cells": int(len(face_df))}
 
 
@@ -165,7 +213,8 @@ def labels_for_ids(face_df, ids):
     return labels, missing
 
 
-def ablation_hcs_for_initial(initial_name, threshold, n=4, min_separation=5):
+def ablation_hcs_for_initial(initial_name, threshold, n=4, min_separation=5,
+                             hcs_only=True, prefer_hc_neighbours=False):
     """:func:`choose_ablation_hcs` on an initial array as the fit loads it:
     its (single) recorded frame, with delta from the ``delta_levels.npy``
     sidecar beside it, which is keyed by ``unique_id``, and the seed
@@ -194,7 +243,9 @@ def ablation_hcs_for_initial(initial_name, threshold, n=4, min_separation=5):
                          % (initial_name, by_uid.size, uid.max()))
     ids, info = choose_ablation_hcs(sheet, by_uid[uid], threshold, n=n,
                                     min_separation=min_separation,
-                                    seed=pattern_seed(initial_name))
+                                    seed=pattern_seed(initial_name),
+                                    hcs_only=hcs_only,
+                                    prefer_hc_neighbours=prefer_hc_neighbours)
     # The ids a RUN will know these cells by are NOT the extract's ``id``
     # column: InnerEarModel re-bases ``id`` to the row label on every
     # construction, and in 13 of the 20 initial arrays the stored column is a
