@@ -559,3 +559,20 @@ The 512 GiB disk bills until `az group delete`, whether or not the VM runs.
 | `scp: realpath /data/mechanical_parameters_fit/: No such file` | `/data/mechanical_parameters_fit` was created before the mount. Redo §3.1 after mounting. |
 | VM gone mid-run | `az vm start -g Simulations -n MechFitVM` and rerun §8's command. |
 | Disk filling | `df -h /data`; expect ~100 GB in total. If it is far above that, stop and look before it fills 512 GiB. |
+
+## 13. Re-running with the steady-state ablation rule (2026-11-27)
+
+`ABLATION_STOP = "steady_near"` in `grid_fit_mechanics_v3.py`: each ablation run
+relaxes until the median vertex speed of the cells touching the ablated ones
+is below 0.001 (4 steps in a row), and the score reads its last frame. The
+first fit stopped each ablation the moment the 4 cells were gone ("removed").
+The base runs are unchanged, so every finished base run is reused.
+
+- Use a **new tag** (e.g. `--tag _ssnear`) on every command, including
+  `--score-only`, `--fine` and `--dry-run`. Records, grids, targets and scores
+  then go to new files and the first fit's files stay as they are.
+- `--dry-run --tag _ssnear` must say `0 base run(s)` are missing for the coarse
+  grid; the ablation runs are new (the folder name carries the rule).
+- The fine grid is centred on the NEW best coarse pair, so its base runs mostly
+  do not exist yet and are simulated too.
+- Disk: about 10 MB per ablation run (first and last frame only).

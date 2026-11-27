@@ -123,6 +123,18 @@ class IVPSolver(EulerSolver):
                 self.eptm.vert_df["is_active"].values
             )[0]
 
+    def _region_rows(self, face_ids):
+        """Boolean mask over the rows of ``(new_pos - pos).reshape(-1, dim)``
+        (one row per ACTIVE vertex, in ``active_verts`` order) that are
+        vertices of the faces whose persistent ``id`` is in ``face_ids``.
+        Used to evaluate the steady-state statistic on a region only."""
+        eptm = self.eptm
+        labels = eptm.face_df.index[eptm.face_df["id"].isin(list(face_ids))]
+        verts = eptm.edge_df.loc[eptm.edge_df["face"].isin(labels), "srce"].unique()
+        # the rows of ``current_pos`` are ``vert_df.loc[active_verts]``
+        row_labels = eptm.vert_df.loc[eptm.active_verts].index.to_numpy()
+        return np.isin(row_labels, verts)
+
     def _record_at(self, t, dt):
         """Write a history snapshot at simulation time ``t`` and stamp
         the dt that produced the step. The stamp is stored as a column
@@ -160,7 +172,7 @@ class IVPSolver(EulerSolver):
               max_wall_seconds=None, min_progress_rate=None,
               progress_window_seconds=30.0, stop_when_removed=None,
               li_interval=None, li_step=None, max_relaxation_time=None,
-              on_cycle=None):
+              on_cycle=None, steady_state_face_ids=None):
         """Solves the ODE from the current time to tf with ADAPTIVE dt
         and edge-crossing safety nets.
 
@@ -597,6 +609,12 @@ class IVPSolver(EulerSolver):
                         _progress_wall = _now
                         _progress_sim = _progress_clock()
                 pos = self.current_pos
+                # Which rows of ``pos`` belong to the region the steady state
+                # is judged on, taken NOW, from the same vertex set ``pos``
+                # describes: topology events later in the step change the
+                # vertex count, and a mask built afterwards would not fit.
+                region_rows = (None if steady_state_face_ids is None
+                               else self._region_rows(steady_state_face_ids))
                 # Snapshot lateral-inhibition levels at the START of
                 # the iteration so the post-manager comparison sees
                 # the FULL change (mechanics + differentiation step).
@@ -917,10 +935,15 @@ class IVPSolver(EulerSolver):
                         # NOTE where the step is accepted above.
                         if steady_state_statistic == "median":
                             # pos is ravelled (x0, y0, x1, y1, ...): one row
-                            # per active vertex, then its speed.
+                            # per active vertex, then its speed. With
+                            # ``steady_state_face_ids`` only the vertices of
+                            # those faces count (all of them if the region has
+                            # no vertex left).
+                            disp = (new_pos - pos).reshape(-1, self.eptm.dim)
+                            if region_rows is not None and region_rows.any():
+                                disp = disp[region_rows]
                             mech_stat = float(np.median(np.linalg.norm(
-                                (new_pos - pos).reshape(-1, self.eptm.dim),
-                                axis=1))) / dt
+                                disp, axis=1))) / dt
                         else:
                             mech_stat = float(np.abs(new_pos - pos).max()) / dt
                         mech_ok = bool(mech_stat < quasi_static_threshold)

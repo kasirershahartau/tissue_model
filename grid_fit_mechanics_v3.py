@@ -43,9 +43,10 @@ the initial patterns' data (see :func:`gamma_sc_estimate`).
 PER SIMULATION (one pattern x one grid point):
   1. the pattern's mechanics-only run to steady state (median vertex speed
      < 1e-3 for 4 steps; no differentiation);
-  2. a fork of its steady state in which 4 well-separated HCs -- the same 4
+  2. a fork of its steady state in which 4 well-separated cells -- the same 4
      at every grid point, chosen once per pattern (ablation_targets) -- are
-     ablated, run until all 4 have been removed.
+     ablated, run to steady state judged on the cells next to them
+     (ABLATION_STOP = "steady_near"); the score reads the last frame.
 One record per simulation goes to ``<RESULTS_DIR>/grid_fit_mechanics_v3_<stage><tag>.jsonl``
 as it finishes, so an interrupted fit keeps what it did and a re-run skips it.
 
@@ -119,7 +120,12 @@ CHOOSE_AFTER_RELAXATION = False
 ABLATE_HCS_ONLY = False
 BASE_STATISTIC = "median"
 BASE_THRESHOLD = 1e-3            # median vertex speed, both stages
-ABLATION_STOP = "removed"
+#: How the ablation run ends. "steady_near" (2026-11-27): it relaxes to steady
+#: state, judged on the median vertex speed of the cells touching the ablated
+#: ones only (run(steady_state_near_ablation=True)), and the score reads its
+#: last frame. The earlier rule was "removed": stop the moment the last ablated
+#: cell is gone, ~0.1 time units after the fork, before the neighbours relax.
+ABLATION_STOP = "steady_near"
 T_END_CAP = 100.0                # cap only; each run stops on its own rule
 MIN_PROGRESS_RATE = 1e-4
 # Per-run wall-clock cap. A stalling parameter corner once used 37% of a whole
@@ -444,6 +450,7 @@ def record_from_terms(stage, key, params, initial, threshold, terms, task=None):
         "ablated_ids": terms.get("ablated_ids"),
         "ablated_labels": terms.get("ablated_labels"),
         "ablation_choice": terms.get("ablation_choice"),
+        "ablation_rule": ABLATION_STOP,
         "base_seed": _recorded_seed(terms.get("base_run")),
         "ablation_seed": _recorded_seed(terms.get("ablation_run")),
         # Everything the scores are computed FROM, so any score -- or a

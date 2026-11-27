@@ -148,6 +148,12 @@ def _evaluate_mechanics_for_sheet(args):
     # is gone, which is the experiment's protocol (run()'s ``ablation_stop``).
     ablation_stop = (str(args[23]) if len(args) > 23 and args[23]
                      else "steady")
+    # "steady_near" = "steady", with the steady state judged on the median
+    # vertex speed of the cells touching the ablated ones only (the cells the
+    # ablation score reads), not the whole tissue's bulk drift.
+    steady_state_near_ablation = ablation_stop == "steady_near"
+    if steady_state_near_ablation:
+        ablation_stop = "steady"
     # OPTIONAL 25th field: the t_end CAP of both runs (each stops earlier on
     # its own rule). None keeps run()'s default of 25, which is SHORTER than
     # the median-1e-3 base run needs (it settled at t=27.5 on E17.5 array 4).
@@ -279,6 +285,7 @@ def _evaluate_mechanics_for_sheet(args):
                         **a0_kwargs,
                         steady_state_statistic=steady_state_statistic,
                         ablation_stop=ablation_stop,
+                        steady_state_near_ablation=steady_state_near_ablation,
                         fit_outputs_only=True,
                         # Safe to coarsen ONLY when the analysis reads the LAST
                         # frame (-1), which is always recorded. A positive frame

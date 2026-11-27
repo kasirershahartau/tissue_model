@@ -246,7 +246,8 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
                            hill_exponent=HILL_EXPONENT,
                            ablation_stop="steady",
                            li_rates=(TAU_N, TAU_D, BETA),
-                           li_interval=None, max_relaxation_time=None):
+                           li_interval=None, max_relaxation_time=None,
+                           steady_state_near_ablation=False):
     """Build a SHORT, deterministic, collision-resistant results-folder name.
 
     ``li_interval`` (time-scale separation) is a different coupling of the
@@ -384,6 +385,10 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
     # different folder.
     if ablated_cells and ablation_stop != "steady":
         canonical += "|ablstop=%s" % ablation_stop
+    # A steady state judged on the ablated cells' neighbours only is a
+    # different stopping rule, so a different folder.
+    if ablated_cells and steady_state_near_ablation:
+        canonical += "|ssnear=1"
     if li_interval is not None:
         canonical += "|tss=%.6g" % float(li_interval)
         if max_relaxation_time is not None:
@@ -590,6 +595,19 @@ def _write_L0(folder, value):
 _ABLATED_IDS_FILE = "ablated_ids.txt"
 
 
+def _ablation_neighbour_ids(sheet, ablated_cells):
+    """Persistent ``id`` of every face touching an ablated face (the ablated
+    faces themselves excluded): the cells whose area change the ablation
+    score reads. ``ablated_cells`` are face LABELS of ``sheet``."""
+    from ablation_targets import cell_adjacency
+    adj = cell_adjacency(sheet)
+    near = set()
+    for c in ablated_cells:
+        near |= adj[int(c)]
+    near -= {int(c) for c in ablated_cells}
+    return [int(sheet.face_df.at[g, "id"]) for g in sorted(near)]
+
+
 def _ablated_cell_ids(sheet, ablated_cells, folder, resuming):
     """The persistent ``id`` of each ablated cell, for the removal stop.
 
@@ -646,7 +664,8 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         restore_resume_state=True, preferred_area_per_cell=False,
         steady_state_statistic="max", hill_exponent=HILL_EXPONENT,
         ablation_stop="steady", tau_n=TAU_N, tau_d=TAU_D, beta=BETA,
-        fit_outputs_only=False, li_interval=None, max_relaxation_time=None):
+        fit_outputs_only=False, li_interval=None, max_relaxation_time=None,
+        steady_state_near_ablation=False):
     """Run a simulation; optionally resume an interrupted one OR
     fork a fresh one from a chosen snapshot of an existing archive.
 
@@ -778,6 +797,12 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         skipped, and so is the drawing that produces the images, which saves
         ~5 MB and a few seconds per run. Output-only, so it is not part of
         the folder name; a run made this way simply lacks those files.
+    steady_state_near_ablation : bool, default False
+        With ``ablated_cells`` and the median steady-state statistic, judge
+        the steady state on the vertices of the ablated cells' NEIGHBOURS
+        only (the cells the ablation score reads) instead of the whole
+        tissue, whose bulk drift can decide when the run stops. A different
+        stopping rule, so a different folder.
     ablation_stop : {"steady", "removed"}, default "steady"
         How a run with ``ablated_cells`` ends. ``"steady"`` keeps the
         historical rule: ``end_on_steady_state`` decides, exactly as for
@@ -946,6 +971,7 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             hill_exponent=hill_exponent, ablation_stop=ablation_stop,
             li_rates=(tau_n, tau_d, beta),
             li_interval=li_interval, max_relaxation_time=max_relaxation_time,
+            steady_state_near_ablation=steady_state_near_ablation,
         )
     elif ablated_cells is not None and len(ablated_cells) > 0:
         # Caller supplied an explicit ``name`` AND an ablation list: keep the
@@ -1737,8 +1763,14 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                 inner.sheet, ablated_cells, name, continue_existing_run)
             run_log.info("ablation stop: ends once cells with id %s are removed",
                          removal_stop_ids)
+        near_ablation_ids = None
+        if steady_state_near_ablation and ablated_cells:
+            near_ablation_ids = _ablation_neighbour_ids(inner.sheet, ablated_cells)
+            run_log.info("steady state judged on the %d neighbours of the ablated "
+                         "cells only", len(near_ablation_ids))
         history = inner.simulate(t_end=t_end, dt=dt, until_steady_state=end_on_steady_state,
                                  stop_when_removed=removal_stop_ids,
+                                 steady_state_face_ids=near_ablation_ids,
                                  lateral_inhibition_threshold=li_steady_state_threshold,
                                  only_differentiation=only_differentiation,
                                  random_forces=random_forces, aging_sensitivity=aging_sensitivity,

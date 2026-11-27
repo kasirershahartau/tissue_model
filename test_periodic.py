@@ -6388,6 +6388,66 @@ class TestMedianSpeedSteadyState:
         with pytest.raises(ValueError, match="steady_state_statistic"):
             self._solve(monkeypatch, self._one_fast_vertex, "mean", 1e-3)
 
+    @staticmethod
+    def _bigger_sheet_and_solver(velocity_fn):
+        """A 6x6 periodic sheet (the 2x2 one of the other tests has every
+        vertex on every face) with a stub velocity."""
+        from solvers import IVPSolver
+        from tyssue.dynamics import model_factory
+        from tyssue.dynamics.effectors import FaceContractility, FaceAreaElasticity
+        from tyssue import History
+        np.random.seed(0)
+        sheet = VirtualSheet.planar_virtual_sheet_2d(
+            "region", nx=6, ny=6, distx=1.0, disty=1.0,
+            maximal_bond_length=10.0, minimal_bond_length=0.05,
+            periodic=True, draw_debug=False)
+        sheet.vert_df["viscosity"] = 1.0
+        sheet.vert_df["is_active"] = 1
+        sheet.active_verts = np.arange(sheet.Nv)
+        sheet.edge_df["is_active"] = 1
+        sheet.face_df["is_active"] = 1
+        sheet.face_df["id"] = sheet.face_df.index.to_numpy()
+        solver = IVPSolver(
+            None, sheet, sheet.geom,
+            model_factory([FaceContractility, FaceAreaElasticity]),
+            manager=None, history=History(sheet, save_every=0.1, save_all=False,
+                                          dt=0.01))
+        solver.ode_func = lambda t, pos: np.asarray(velocity_fn(t, pos))
+        return sheet, solver
+
+    def test_the_steady_state_can_be_judged_on_a_region_only(self):
+        """Everything outside one face moves fast, the face's own vertices do
+        not: the whole-tissue median never settles, the median over that
+        face's vertices does (``steady_state_face_ids``)."""
+        holder = {}
+
+        def velocity(t, pos):
+            v = np.full_like(pos, 0.5)
+            v.reshape(-1, 2)[holder["rows"]] = 0.0
+            return v
+
+        sheet, solver = self._bigger_sheet_and_solver(velocity)
+        face = int(sheet.face_df.index[0])
+        holder["rows"] = solver._region_rows([face])
+        assert 0 < holder["rows"].sum() < len(holder["rows"])
+        # the region rows are exactly the vertices of that face
+        verts = set(sheet.edge_df.loc[sheet.edge_df["face"] == face, "srce"])
+        row_labels = sheet.vert_df.loc[sheet.active_verts].index.to_numpy()
+        assert set(row_labels[holder["rows"]]) == verts
+
+        def run(ids, tf=0.1):
+            sh, sv = self._bigger_sheet_and_solver(velocity)
+            sv.solve(tf=tf, dt=0.01, max_displacement=1e9, save_interval=tf,
+                     until_steady_state=True, quasi_static_threshold=1e-3,
+                     check_mechanical_steady=True,
+                     check_lateral_inhibition_steady=False,
+                     steady_state_min_steps=4, steady_state_statistic="median",
+                     steady_state_face_ids=ids)
+            return sv.prev_t
+
+        assert run(None) >= 0.1 - 1e-9          # bulk still moving: runs to tf
+        assert run([face]) < 0.06                # the region is still: 4 steps
+
     def test_folder_name_separates_the_two_criteria(self):
         import run_model
         kw = dict(initial_sheet_name="arr0", gammaSC=0.0105,
@@ -6532,6 +6592,21 @@ class TestFitOutputsSeedsAndScores:
         ok = g.record_from_terms("E17.5", "k", {}, "arr0", 0.4,
                                  {"base_run": name, "ablation_run": "abl"})
         assert (ok["base_seed"], ok["ablation_seed"]) == (11, 12)
+
+    def test_the_ablation_rule_does_not_rename_the_base_runs(self):
+        """The ablation rule is a field of the task, not of the BASE run's
+        name, so switching it reuses every finished base run (the smoke
+        point's folder name, as written on 2026-11-26, is the reference)."""
+        import grid_fit_mechanics_v3 as g
+        from mechanics_eval import base_run_name
+        task = g.build_task("E17.5", "initial_array_0_for_E17", 4.0, 0.01, 4.0,
+                            [83, 265, 280, 332], 0.2067267631)
+        assert g.ABLATION_STOP == "steady_near" and task[23] == "steady_near"
+        assert base_run_name(task) == ("fit_gSC0.0100_gHC4.00_aHC4.00_ps0.00_"
+                                       "medv0.001_pacell_h5_ed0c68019a")
+        old = list(task)
+        old[23] = "removed"
+        assert base_run_name(tuple(old)) == base_run_name(task)
 
     def test_the_raw_data_reproduces_every_observable(self, tmp_path,
                                                        monkeypatch):
@@ -6742,7 +6817,8 @@ class TestFitOutputsSeedsAndScores:
         assert g.re_extract("E17.5") == 0
         assert seen == [("base", "abl", [5], [7], dict(
             type_by="delta_level", threshold=0.4, post_ablation_frame=-1,
-            require_ablated_removed=True))]                 # the failed one: not read
+            require_ablated_removed=g.ABLATION_STOP == "removed"))]
+        # (the failed one: not read)
         out = [json.loads(l) for l in open(
             tmp_path / (g.RECORDS % ("E17.5", "_reextract")))]
         assert g.differing_fields(ok, out[0]) == [] and out[1] == failed

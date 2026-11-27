@@ -1238,7 +1238,7 @@ class InnerEarModel:
                  max_wall_seconds=None, min_progress_rate=None, progress_window_seconds=30.0,
                  restore_resume_state=True, steady_state_statistic="max",
                  stop_when_removed=None, li_interval=None,
-                 max_relaxation_time=None):
+                 max_relaxation_time=None, steady_state_face_ids=None):
         """Run the simulation until ``t_end`` (or, if
         ``until_steady_state`` is True, until the dynamics settle).
 
@@ -1611,6 +1611,7 @@ class InnerEarModel:
             li_interval=li_interval, li_step=li_step,
             max_relaxation_time=max_relaxation_time,
             on_cycle=on_cycle,
+            steady_state_face_ids=steady_state_face_ids,
         )
         # fig, ax = plot_forces(self.sheet, geom, model, ['x', 'y'], 1)
         # plt.show()
