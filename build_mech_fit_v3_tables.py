@@ -54,9 +54,12 @@ def sem(x):
     return float(np.std(x, ddof=1) / np.sqrt(len(x))) if len(x) > 1 else float("nan")
 
 
+TAG = ""
+
+
 def load_records(d, stage):
     out = []
-    with open(os.path.join(d, "grid_fit_mechanics_v3_%s.jsonl" % stage)) as fh:
+    with open(os.path.join(d, "grid_fit_mechanics_v3_%s%s.jsonl" % (stage, TAG))) as fh:
         for line in fh:
             if line.strip():
                 out.append(json.loads(line))
@@ -115,7 +118,7 @@ def points_table(d, scores):
     rows = []
     targets = scores["targets"]
     for stage in STAGES:
-        grid = json.load(open(os.path.join(d, "grid_fit_mechanics_v3_grid_%s.json" % stage)))
+        grid = json.load(open(os.path.join(d, "grid_fit_mechanics_v3_grid_%s%s.json" % (stage, TAG))))
         coarse = {point_key(p["alphaHC"], p["gammaSC"], p["R_gamma"]) for p in grid["points"]}
         for key, summ in scores["summaries"][stage].items():
             parts = dict(x.split("=") for x in key.split("|"))
@@ -192,10 +195,15 @@ def main(argv=None):
     ap.add_argument("--dir", default=os.environ.get("TISSUE_RESULTS_DIR", MECH_FIT_DIR))
     ap.add_argument("--out", default=None)
     ap.add_argument("--top-pairs", type=int, default=200)
+    ap.add_argument("--tag", default="",
+                    help="the fit's --tag (e.g. _ssnear): reads its records, "
+                         "grids and scores, writes mechanics_tables_v3<tag>.xlsx")
     a = ap.parse_args(argv)
+    global TAG
+    TAG = a.tag
     d = a.dir
-    out = a.out or os.path.join(d, "mechanics_tables_v3.xlsx")
-    scores = json.load(open(os.path.join(d, "grid_fit_mechanics_v3_scores.json")))
+    out = a.out or os.path.join(d, "mechanics_tables_v3%s.xlsx" % TAG)
+    scores = json.load(open(os.path.join(d, "grid_fit_mechanics_v3_scores%s.json" % TAG)))
     best = scores["ranked_pairs"][0]
     recs = {s: load_records(d, s) for s in STAGES}
     runs = pd.DataFrame([runs_row(r) for s in STAGES for r in recs[s]])
