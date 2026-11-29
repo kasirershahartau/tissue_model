@@ -1,32 +1,36 @@
-"""The three mechanical fit observables at the best-fitting parameters.
+"""The three mechanical fit observables at the best-fitting parameters (v3 fit).
 
     python plot_mechanics_fit_violin.py
-    python plot_mechanics_fit_violin.py --zero-baseline --out somewhere/fig
+    python plot_mechanics_fit_violin.py --tag "" --zero-baseline --out somewhere/fig
 
 Three panels, one per term the mechanical fit was scored on, sharing an x axis of
 model and experiment side by side for each stage. Styling follows
 plot_neighbor_pairs.py: the star is the mean and the whisker the SEM, models are
-violins, and an experiment is a bar unless it has at least VIOLIN_MIN_N repeats —
+violins, and an experiment is a bar unless it has at least VIOLIN_MIN_N repeats --
 the two ratios rest on 2-3 movies, too few for a kernel density to mean anything,
 while shrinkage has 14 cut discs and gets a violin like the models.
 
-WHICH MODEL. The best-fitting parameter point of each stage, by total chi^2 over
-the three terms, taken from mechanics_points.pkl. Points where a term could not
-be measured are excluded first: their undefined terms sum to a total chi^2 of
-zero, which would otherwise rank a point that produced no data as the best fit.
-Each surviving point carries exactly one run per initial array, and those runs
-are the violin.
+WHICH MODEL. The v3 grid fit (grid_fit_mechanics_v3.py) writes
+``grid_fit_mechanics_v3_scores<tag>.json``; its top-ranked (E17.5, P0) pair is
+the best fit, and each stage's violin is that point's own simulations -- one per
+initial array. ``--tag`` picks the fit: "_ssnear" (default; ablation judged near
+the ablated cells) or "" (the first, whole-sheet rule).
+
+SHRINKAGE is drawn as a percentage, 100 * (1 - lambda), the way the experiment
+reports it, with lambda = sqrt(lambda^2) per simulation (Eq. 31). A simulation
+with lambda^2 <= 0 has no shrinkage minimum and is left out of the violin; the
+fit scores such a point worst-case, so none occurs at a best point.
 
 THE AXES START AT THE DATA, NOT AT ZERO. Two of the three terms are HC-over-SC
 ratios, where the meaningful reference is 1 (hair cells and support cells
 behaving alike), not 0. --zero-baseline restores a zero origin.
 
-A NOTE ON THE ERROR BARS. The fit's own z divides by the EXPERIMENTAL SEM alone,
-because the model side enters as a single pooled mean. The model SEM drawn here
-is therefore descriptive — it says how much the arrays disagreed — and is not
-what the chi^2 was computed with.
+A NOTE ON THE ERROR BARS. The fit's chi^2 divides by the experimental SEM AND the
+model SEM added in quadrature (mechanics_scoring.chi2); the whiskers drawn here are
+each group's own SEM over its arrays or repeats.
 """
 import argparse
+import json
 import os
 
 import matplotlib
@@ -36,7 +40,6 @@ from matplotlib.ticker import MultipleLocator
 import numpy as np
 import pandas as pd
 
-from post_processing import RESULTS_DIR
 from plot_neighbor_pairs import (STYLE, STYLE_LABEL, POINT_SIZE, POINT_COLOUR,
                                  MEAN_MARKERSIZE, _mean_sem, _draw,
                                  _x, _tight_limits)
@@ -46,8 +49,8 @@ TERMS = [("roundness_ratio", "roundness_ratio_mean",
           "HC : SC roundness ratio", 0.05),
          ("ablation_ratio", "ablation_ratio_mean",
           "HC : SC area change ratio\nnear the ablation", 0.1),
-         ("shrinkage", "shrinkage_pct",
-          "linear shrinkage of a cut disc (%)", 5)]
+         ("shrinkage", "shrinkage",
+          "linear shrinkage of a cut disc (%)", 2)]
 # (stage, kind, label) left to right; _x adds BLOCK_GAP to the P0 pair
 SOURCES = [("E17.5", "model", "model\nE17.5"),
            ("E17.5", "exp", "experiment\nE17.5"),
@@ -62,75 +65,61 @@ VIOLIN_MIN_N = 10
 TOP_PAD = 0.15
 
 
-def best_point(points, stage):
-    """The lowest total chi^2 among the points where every term was measured."""
-    g = points[points["stage"] == stage]
-    usable = g[(g["n_sheets"] > 0) & np.all(
-        [np.isfinite(g["%s_chi2" % t]) for t, _c, _l, _s in TERMS], axis=0)]
-    if not len(usable):
-        raise SystemExit("no fully measured parameter point for %s" % stage)
-    return usable.sort_values("total_chi2").iloc[0], len(g) - len(usable)
+MECH_FIT_DIR = r"D:\Kasirer\model_results\mechanical_parameters_fit"
 
 
-def runs_of(runs, stage, point):
-    """The runs belonging to one parameter point.
-
-    The point stores the two stiffness RATIOS and the free parameters; a run
-    stores the absolute stiffnesses. Matching on all four pins the point down to
-    its own runs — gammaSC and A0 alone are shared across scans.
-    """
-    m = ((runs["stage"] == stage)
-         & np.isclose(runs["gammaSC"], point["gammaSC"])
-         & np.isclose(runs["A0"], point["A0"], rtol=1e-6)
-         & np.isclose(runs["alphaHC"] / runs["alphaSC"], point["R_alpha"],
-                      rtol=1e-3)
-         & np.isclose(runs["gammaHC"] / runs["gammaSC"], point["R_gamma"],
-                      rtol=1e-3))
-    return runs[m]
-
-
-def _usable(runs, term):
-    """Rows of ``runs`` whose value for this term means anything.
-
-    In 32 of the 474 ablation runs in the table the post-ablation frame is
-    identical to the pre-ablation one — every cell's area is unchanged, so every
-    ratio is exactly 1 and the HC-over-SC ratio is a meaningless 1.0. The fit
-    skipped the ablation term for those sheets (see mechanics_eval, "Skip ONLY
-    the ablation term") while keeping their perfectly good roundness, and
-    dropping them here reproduces the stored chi^2 to eight decimals. The base
-    run is fine, so the filter applies to this ONE term, not to the run.
-    """
-    if term != "ablation_ratio":
-        return np.ones(len(runs), bool)
-    if "ablation_measured" in runs.columns:      # patched or rebuilt table
-        return runs["ablation_measured"].astype(bool).to_numpy()
-    return ~(np.isclose(runs["hc_area_change_mean"], 1.0)
-             & np.isclose(runs["sc_area_change_mean"], 1.0))
+def _experiment_values(stage):
+    """The per-repeat experimental values of each term (as the fit averages them);
+    shrinkage in percent."""
+    from post_processing import load_experimental_results
+    from mechanics_scoring import _EXPERIMENTAL_TYPE
+    out = {}
+    for term, exp_type in _EXPERIMENTAL_TYPE.items():
+        arrays = [np.asarray(a, float)
+                  for a in load_experimental_results(stage, exp_type)]
+        out[term] = np.array([a[np.isfinite(a)].mean() for a in arrays
+                              if np.isfinite(a).any()])
+    out["shrinkage"] = np.array(
+        [float(np.asarray(a, float).mean())
+         for a in load_experimental_results(stage, "cut shrinkage")])
+    return out
 
 
-def gather(results_dir=RESULTS_DIR):
-    points = pd.read_pickle(os.path.join(results_dir, "mechanics_points.pkl"))
-    runs = pd.read_pickle(os.path.join(results_dir, "mechanics_runs.pkl"))
-    exp = pd.read_pickle(os.path.join(results_dir, "mechanics_experiment.pkl"))
+def _model_values(sims):
+    """Per-array values of the three terms from a point's simulations."""
+    ok = [r for r in sims if not r.get("failed")]
+    lam_sq = np.array([r["lambda_squared"] if r.get("lambda_squared") is not None
+                       else np.nan for r in ok], float)
+    return {"roundness_ratio": np.array([r["roundness_ratio"] for r in ok
+                                         if r.get("roundness_ratio") is not None]),
+            "ablation_ratio": np.array([r["ablation_ratio"] for r in ok
+                                        if r.get("ablation_ratio") is not None]),
+            "shrinkage": 100 * (1 - np.sqrt(lam_sq[lam_sq > 0]))}
 
+
+def gather(tag="_ssnear", results_dir=MECH_FIT_DIR):
+    with open(os.path.join(results_dir,
+                           "grid_fit_mechanics_v3_scores%s.json" % tag)) as fh:
+        scores = json.load(fh)
+    best = scores["ranked_pairs"][0]
     chosen = {}
     for stage in ("E17.5", "P0"):
-        point, skipped = best_point(points, stage)
-        chosen[stage] = (point, runs_of(runs, stage, point), skipped)
+        key = best[stage]
+        chosen[stage] = (key, scores["simulations"][stage][key],
+                         dict(zip(("terms", "J"), (best["terms_" + stage],
+                                                   best["J_" + stage]))))
+    exp = {s: _experiment_values(s) for s in chosen}
 
     out = []
     for i, (stage, kind, label) in enumerate(SOURCES):
-        point, g, _skipped = chosen[stage]
-        for term, col, _ylabel, _step in TERMS:
-            if kind == "exp":
-                v = exp[(exp["stage"] == stage)
-                        & (exp["term"] == term)]["value"].to_numpy(float)
-            else:
-                v = g[_usable(g, term)][col].dropna().to_numpy(float)
+        key, sims, _score = chosen[stage]
+        model = _model_values(sims)
+        for term, _col, _ylabel, _step in TERMS:
+            v = exp[stage][term] if kind == "exp" else model[term]
             m, s = _mean_sem(v)
             face, edge = STYLE[(kind == "model", stage)]
-            # The shrinkage experiment has 14 cut discs — enough for a density,
-            # unlike the 2-3 movies behind the two ratios — so it is drawn like
+            # The shrinkage experiment has 14 cut discs -- enough for a density,
+            # unlike the 2-3 movies behind the two ratios -- so it is drawn like
             # a model, violin and small points.
             violin = kind == "model" or len(v) >= VIOLIN_MIN_N
             out.append(dict(index=i, stage=stage, kind=kind, label=label,
@@ -140,7 +129,7 @@ def gather(results_dir=RESULTS_DIR):
                             point_size=POINT_SIZE["model" if violin else "exp"],
                             unit="movies/repeats" if kind == "exp" else "arrays",
                             n_runs=len(v)))
-    return out, chosen
+    return out, chosen, best
 
 
 def main():
@@ -159,10 +148,12 @@ def main():
     ap.add_argument("--out", default=None,
                     help="output path; the extension is ignored, both .png and"
                          " .svg are written")
+    ap.add_argument("--tag", default="_ssnear",
+                    help='which v3 fit: "_ssnear" (default) or "" (whole-sheet rule)')
     ap.add_argument("--seed", type=int, default=0, help="jitter seed")
     a = ap.parse_args()
 
-    data, chosen = gather()
+    data, chosen, best = gather(a.tag)
     if a.exp_no_bar:
         # only the rows that would be BARS lose their shape; the shrinkage
         # experiment has 14 repeats and keeps its violin
@@ -170,15 +161,13 @@ def main():
             if d["kind"] == "exp" and not d.get("as_violin", False):
                 d["draw_shape"] = False
 
-    for stage, (point, g, skipped) in chosen.items():
-        print("  %s best point: R_alpha=%.3f  R_gamma=%.4f  gammaSC=%.4f  A0=%.4f"
-              % (stage, point["R_alpha"], point["R_gamma"], point["gammaSC"],
-                 point["A0"]))
-        print("     total chi^2 %.3f = %s   (%d run(s); %d point(s) skipped as"
-              " not fully measured)"
-              % (point["total_chi2"],
-                 " + ".join("%.3f" % point["%s_chi2" % t] for t, _c, _l, _s in TERMS),
-                 len(g), skipped))
+    for stage, (key, sims, score) in chosen.items():
+        print("  %s best point %s: J = %.3f = %s  (%d simulation(s))"
+              % (stage, key, score["J"],
+                 " + ".join("%.3f" % score["terms"][t] for t, _c, _l, _s in TERMS),
+                 len(sims)))
+    print("  chi^2 of the stress term: %.3f; J_mech = %.3f"
+          % (best["chi2_stress"], best["J_mech"]))
     print("\n  %-22s %-6s %-11s %8s %8s %5s"
           % ("term", "stage", "source", "mean", "SEM", "n"))
     for d in data:
@@ -223,8 +212,8 @@ def main():
                  "  (star = mean, whisker = SEM)", fontsize=11.5, y=0.985)
     fig.subplots_adjust(left=0.145, right=0.98, top=0.955, bottom=0.155)
 
-    stem = os.path.splitext(a.out or os.path.join(RESULTS_DIR,
-                                                  "mechanics_fit_violin"))[0]
+    stem = os.path.splitext(a.out or os.path.join(
+        MECH_FIT_DIR, "mechanics_fit_violin_v3%s" % a.tag))[0]
     for ext in ("png", "svg"):
         fig.savefig("%s.%s" % (stem, ext), dpi=200)
         print("\nwrote %s.%s" % (stem, ext))
