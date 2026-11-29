@@ -119,6 +119,18 @@ PILOT_MECHANICS = {"E17.5": {"alphaHC": 3.5, "gammaSC": 0.0105, "R_gamma": 6.746
                    "P0": {"alphaHC": 1.757, "gammaSC": 0.0105, "R_gamma": 3.851}}
 
 
+def _gamma_sc(mech, initial):
+    """The raw lattice-unit gammaSC a pattern runs at. A mechanical fit from
+    2026-11-29 on reports the DIMENSIONLESS ``gammaTilde``; each pattern then
+    runs at Gamma~ L0^2 (L0 = its mean initial perimeter), exactly as the fit
+    did. A plain ``gammaSC`` (earlier fits, the pilot) is used as it is."""
+    if mech.get("gammaTilde") is None:
+        return mech["gammaSC"]
+    from grid_fit_mechanics_v3 import GAMMA_SC_DECIMALS, pattern_length_unit
+    return round(float(mech["gammaTilde"]) * pattern_length_unit(initial) ** 2,
+                 GAMMA_SC_DECIMALS)
+
+
 def _canonical(stage, initial, mech, li, pt, repeat):
     """Everything that makes two runs different models or different repeats.
     t_end is NOT in it: a run asked to go further is extended in place."""
@@ -169,7 +181,7 @@ def run_one(task):
     out = {k: task[k] for k in ("stage", "initial", "index", "pt", "repeat",
                                 "name", "t_end", "mech", "li", "save_interval")}
     try:
-        run(m["gammaSC"], m["R_gamma"], m["alphaHC"], task["pt"],
+        run(_gamma_sc(m, task["initial"]), m["R_gamma"], m["alphaHC"], task["pt"],
             initial_sheet_name=task["initial"], name=task["name"],
             stress_dependent=task["pt"] > 0,
             dimensionless_stress=True,
@@ -431,7 +443,9 @@ def main(argv=None):
     ap.add_argument("--t-end", dest="t_end", type=float, default=T_END)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--li", type=float, nargs=3, metavar=("pS", "pR", "pD"))
-    ap.add_argument("--mechanics", help="JSON file: {stage: {alphaHC, gammaSC, R_gamma}}")
+    ap.add_argument("--mechanics", help="JSON file: {stage: {alphaHC, gammaSC | gammaTilde, "
+                         "R_gamma}}; gammaTilde (the fit's dimensionless "
+                         "Gamma~) is run as Gamma~ L0^2 per pattern")
     ap.add_argument("--tag", default="")
     ap.add_argument("--pilot", action="store_true",
                     help="pT = 0, arrays 0-1, one repeat, PILOT_* parameters; "

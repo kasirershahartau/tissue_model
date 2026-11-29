@@ -6686,8 +6686,8 @@ class TestFitOutputsSeedsAndScores:
         assert e["n_cells"] == len(fd)
 
     def test_the_grid_gamma_sc_reproduces_the_measured_shrinkage(self):
-        """gammaSC_bar plugged back into Eq. 40 (A0 = A) gives lambda_exp,
-        and the five grid values sit evenly inside (0, 2 gammaSC_bar)."""
+        """gammaSC_bar plugged back into Eq. 40 (A0 = A) gives lambda_exp;
+        the Gamma~ fractions are five evenly spaced multiples (step 0.3)."""
         import grid_fit_mechanics_v3 as g
         from mechanics_scoring import shrinkage_lambda_squared
         rng = np.random.default_rng(8)
@@ -6701,54 +6701,131 @@ class TestFitOutputsSeedsAndScores:
                                "contractility": gsc * (1 + (r - 1) * w)})
             assert shrinkage_lambda_squared(fd) == pytest.approx(0.9249 ** 2,
                                                                  rel=1e-12)
-        vals = [f * 2 for f in g.GAMMA_SC_FRACTIONS]
-        assert np.allclose(np.diff([0] + vals + [2 * 2]), 2 * 2 / 6)
+        assert len(g.GAMMA_SC_FRACTIONS) == 5
+        assert np.allclose(np.diff(g.GAMMA_SC_FRACTIONS), 0.3)
 
     @staticmethod
-    def _coarse_record(tmp_path, monkeypatch, bar=0.0152):
+    def _coarse_record(tmp_path, monkeypatch, bar=0.0152, alphas=None):
         import json
         import grid_fit_mechanics_v3 as g
         monkeypatch.setattr(g, "RESULTS_DIR", str(tmp_path))
         monkeypatch.setattr(g, "TAG", "")
-        rows = [{"alphaHC": a, "R_gamma": r, "gammaSC_bar": bar * a / r,
-                 "gammaSC_bar_per_pattern": [bar * a / r]}
-                for a in g.GRID_ALPHA_HC for r in g.GRID_R_GAMMA]
+        alphas = alphas or g.GRID_ALPHA_HC
+        rows = [{"alphaHC": a, "R_gamma": r, "gammaTilde_bar": bar * a / r,
+                 "gammaTilde_ref": bar * a / r,
+                 "gammaTilde_bar_per_pattern": [bar * a / r]}
+                for a in alphas for r in g.GRID_R_GAMMA]
         (tmp_path / (g.GRID % ("E17.5", ""))).write_text(json.dumps(
-            {"per_point": True, "pooled_gammaSC_bar": bar,
+            {"per_point": True, "pooled_gammaTilde_ref": bar,
              "fractions": g.GAMMA_SC_FRACTIONS, "bars": rows}))
         return g
 
     def test_the_fine_grid_is_a_quarter_of_the_coarse_spacing(self, tmp_path,
                                                                monkeypatch):
         g = self._coarse_record(tmp_path, monkeypatch)
-        bar = 0.0152 * 6 / 4                     # the (6, 4) pair's own bar
-        centre = (6.0, round(bar, 5), 4.0)
+        ref = 0.0152 * 7 / 5                     # the (7, 5) pair's own ref
+        centre = (7.0, round(1.5 * ref, 8), 5.0)
         grid, info = g.build_fine_grid("E17.5", centre)
         assert len(grid) == 125 and len(set(grid)) == 125 and centre in grid
         a = sorted({p[0] for p in grid}); r = sorted({p[2] for p in grid})
         gs = sorted({p[1] for p in grid})
-        assert np.allclose(a, [5.0, 5.5, 6.0, 6.5, 7.0])
-        assert np.allclose(r, [3.0, 3.5, 4.0, 4.5, 5.0])
-        assert np.allclose(np.diff(gs), bar / 3 / 4, atol=2e-5)
-        assert info["coarse_steps"]["gammaSC"] == pytest.approx(bar / 3)
+        assert np.allclose(a, [5.5, 6.25, 7.0, 7.75, 8.5])
+        assert np.allclose(r, [4.0, 4.5, 5.0, 5.5, 6.0])
+        assert np.allclose(np.diff(gs), 0.3 * ref / 4, rtol=1e-6)
+        assert info["coarse_steps"]["gammaTilde"] == pytest.approx(0.3 * ref)
 
     def test_the_fine_grid_shifts_inward_at_a_lower_bound(self, tmp_path,
                                                           monkeypatch):
-        """At alpha_HC = R_gamma = 2 the centred window would reach 1.0; it is
-        shifted up one step instead. gammaSC at its lowest coarse value
-        (bar/3) needs no shift: bar/3 - 2 bar/12 = bar/6 > 0."""
-        g = self._coarse_record(tmp_path, monkeypatch)
-        bar = 0.0152                                  # the (2, 2) pair's bar
-        grid, info = g.build_fine_grid("E17.5", (2.0, round(bar / 3, 5), 2.0))
-        a = sorted({p[0] for p in grid}); r = sorted({p[2] for p in grid})
-        gs = sorted({p[1] for p in grid})
-        assert np.allclose(a, [1.5, 2.0, 2.5, 3.0, 3.5])
-        assert np.allclose(r, [1.5, 2.0, 2.5, 3.0, 3.5])
-        assert gs[0] == pytest.approx(bar / 6, abs=2e-5) and len(gs) == 5
+        """A coarse alpha_HC of 1.5 (fine step 0.375) would reach 0.75 at -2
+        steps; the window is shifted up one step instead, never past 1."""
+        g = self._coarse_record(tmp_path, monkeypatch,
+                                alphas=[1.5, 3.0, 4.5, 6.0, 7.5])
+        ref = 0.0152 * 1.5 / 3
+        grid, info = g.build_fine_grid("E17.5", (1.5, round(0.9 * ref, 8), 3.0))
+        a = sorted({p[0] for p in grid}); gs = sorted({p[1] for p in grid})
+        assert np.allclose(a, [1.125, 1.5, 1.875, 2.25, 2.625])
         assert info["offsets"]["alphaHC"] == [-1, 0, 1, 2, 3]
-        assert info["offsets"]["gammaSC"] == [-2, -1, 0, 1, 2]
+        assert info["offsets"]["gammaTilde"] == [-2, -1, 0, 1, 2]   # f 0.9 needs none
+        assert len(gs) == 5 and gs[0] == pytest.approx(0.9 * ref - 0.15 * ref)
         assert len(grid) == 125 and all(p[0] > 1 and p[2] > 1 and p[1] > 0
                                         for p in grid)
+
+    def test_fine_grid_neighbours_have_distinct_keys(self, tmp_path,
+                                                     monkeypatch):
+        """Gamma~ is ~1e-3 and the fine step a few 1e-5: the key must resolve it."""
+        g = self._coarse_record(tmp_path, monkeypatch, bar=0.0016)
+        ref = 0.0016 * 7 / 5
+        grid, _ = g.build_fine_grid("E17.5", (7.0, round(1.5 * ref, 8), 5.0))
+        keys = [g.point_key(*p) for p in grid]
+        assert len(set(keys)) == 125
+
+    def test_the_grid_nodes_are_fractions_of_the_reference_and_shared(
+            self, monkeypatch):
+        """With a common reference both stages get the SAME nodes; each
+        stage's own Gamma~_bar is only recorded."""
+        import grid_fit_mechanics_v3 as g
+        monkeypatch.setattr(g.ms, "experimental_targets",
+                            lambda s: {"shrinkage": (0.92, 0.01, 1)})
+        own = {"E17.5": 0.0020, "P0": 0.0024}
+        monkeypatch.setattr(g, "gamma_sc_estimate",
+                            lambda st, ini, a, r, lam=None: (own[st] * 4.0,
+                                                             [own[st] * 4.0] * len(ini)))
+        monkeypatch.setattr(g, "pattern_length_unit", lambda i: 2.0)   # L0^2 = 4
+        ref = {(a, r): 0.0022 for a in (4.0, 7.0) for r in (3.0, 5.0)}
+        out = {}
+        for st in g.STAGES:
+            out[st] = g.build_grid(st, ["x", "y"], [4.0, 7.0], [3.0, 5.0],
+                                   reference=ref)
+        assert out["E17.5"][0] == out["P0"][0]
+        grid, info = out["E17.5"]
+        assert len(grid) == 4 * 5 and info["reference"] == "common"
+        node = [p[1] for p in grid if p[0] == 4.0 and p[2] == 3.0]
+        assert np.allclose(node, [f * 0.0022 for f in g.GAMMA_SC_FRACTIONS])
+        row = info["bars"][0]
+        assert row["gammaTilde_bar"] == pytest.approx(0.0020)
+        assert row["gammaTilde_ref"] == pytest.approx(0.0022)
+        # without a reference the stage's own Gamma~_bar is the reference
+        grid_own, info_own = g.build_grid("P0", ["x"], [4.0], [3.0])
+        assert info_own["reference"] == "stage"
+        assert grid_own[2][1] == pytest.approx(1.5 * 0.0024)
+
+    def test_every_pattern_runs_at_the_same_dimensionless_gamma(
+            self, tmp_path, monkeypatch):
+        """gammaSC_i = Gamma~ L0_i^2 per pattern, recorded with Gamma~."""
+        import json
+        g = self._coarse_record(tmp_path, monkeypatch)
+        monkeypatch.setattr(g, "ablation_targets", lambda stage, initials: {
+            i: {"ids": [1], "threshold": 0.4, "min_separation_hops": 5,
+                "neighbours_hc_sc": [(0, 6)]} for i in initials})
+        L0 = {"p1": 3.3, "p2": 3.5}
+        monkeypatch.setattr(g, "pattern_length_unit", lambda i: L0[i])
+        got = {}
+
+        def fake_pool(tasks, workers, handle):
+            for key, task in tasks:
+                got[key] = task
+                handle(key, {"base_run": "b", "ablation_run": "a",
+                             "hc_roundness": None, "sc_roundness": None,
+                             "lambda_squared": 0.8, "stress": 0.3,
+                             "length_unit": 1.0, "energy_sums": {}}, 1, 1)
+
+        import grid_fit_mechanics_v2
+        monkeypatch.setattr(grid_fit_mechanics_v2, "run_task_pool", fake_pool)
+        monkeypatch.setattr(g, "_recorded_seed", lambda name: None)
+        g.simulate("E17.5", ["p1", "p2"], [(7.0, 0.0021, 5.0)], 1)
+        key = g.point_key(7.0, 0.0021, 5.0)
+        assert key == "aHC=7.0000|gT=0.00210000|Rg=5.0000"
+        recs = {r["initial"]: r for r in
+                (json.loads(l) for l in (tmp_path / (g.RECORDS % ("E17.5", "")))
+                 .read_text().splitlines())}
+        for ini, l0 in L0.items():
+            assert recs[ini]["gammaTilde"] == 0.0021
+            assert recs[ini]["gammaSC"] == pytest.approx(0.0021 * l0 ** 2, abs=6e-6)
+            assert recs[ini]["gammaHC"] == pytest.approx(
+                recs[ini]["gammaSC"] * 5.0)
+            assert got["%s @ %s" % (key, ini)][0] == recs[ini]["gammaSC"]
+        assert (recs["p1"]["gammaSC"] / L0["p1"] ** 2
+                == pytest.approx(recs["p2"]["gammaSC"] / L0["p2"] ** 2, rel=1e-3))
 
     _TARGETS = {
         "E17.5": {"roundness_ratio": (1.2, 0.05, 3), "ablation_ratio": (0.85, 0.1, 2),
@@ -6774,7 +6851,7 @@ class TestFitOutputsSeedsAndScores:
             t = cls._TARGETS[s]
             (tmp_path / (g.GRID % (s, ""))).write_text(json.dumps({
                 "initials": ["a", "b"],
-                "points": [{"alphaHC": a, "gammaSC": gs, "R_gamma": r}
+                "points": [{"alphaHC": a, "gammaTilde": gs, "R_gamma": r}
                            for a, gs, r in coarse[s]]}))
             lines = []
             for p in coarse[s] + [fine[s]]:
@@ -6812,12 +6889,12 @@ class TestFitOutputsSeedsAndScores:
             self, tmp_path, monkeypatch):
         import json
         g = self._coarse_record(tmp_path, monkeypatch)
-        bar = 0.0152 * 6 / 4
-        _, info = g.build_fine_grid("E17.5", (6.0, round(bar, 5), 4.0))
+        bar = 0.0152 * 7 / 5
+        _, info = g.build_fine_grid("E17.5", (7.0, round(bar, 8), 5.0))
         g.check_fine_grid_unchanged("E17.5", info)          # nothing on disk yet
         (tmp_path / (g.FINE_GRID % ("E17.5", ""))).write_text(json.dumps(info))
         g.check_fine_grid_unchanged("E17.5", info)          # the same grid: fine
-        _, moved = g.build_fine_grid("E17.5", (4.0, round(0.0152 * 4 / 4, 5), 4.0))
+        _, moved = g.build_fine_grid("E17.5", (10.0, round(0.0152 * 10 / 5, 8), 5.0))
         with pytest.raises(SystemExit, match="coarse records have changed"):
             g.check_fine_grid_unchanged("E17.5", moved)
 
@@ -6950,6 +7027,7 @@ class TestFitOutputsSeedsAndScores:
     def test_two_points_sharing_a_run_folder_are_refused(self, tmp_path,
                                                          monkeypatch):
         g = self._coarse_record(tmp_path, monkeypatch)
+        monkeypatch.setattr(g, "pattern_length_unit", lambda i: 1.0)
         monkeypatch.setattr(g, "ablation_targets", lambda stage, initials: {
             "arr": {"ids": [1], "threshold": 0.4, "min_separation_hops": 5,
                     "neighbours_hc_sc": [(0, 6)]}})
@@ -6957,6 +7035,26 @@ class TestFitOutputsSeedsAndScores:
         with pytest.raises(SystemExit, match="share run folders"):
             g.simulate("E17.5", ["arr"], [(6.0, 0.01231, 4.0),
                                           (6.0, 0.01234, 4.0)], 1, dry_run=True)
+
+    def test_the_pt_fit_runs_a_gamma_tilde_as_gamma_tilde_l0_squared(
+            self, monkeypatch):
+        """pt_fit_v3 reads the mechanical fit's dimensionless Gamma~ and gives
+        every pattern Gamma~ L0^2, as the fit did; a plain gammaSC is kept."""
+        import grid_fit_mechanics_v3 as g
+        import pt_fit_v3
+        monkeypatch.setattr(g, "pattern_length_unit",
+                            lambda i: {"a": 3.3, "b": 3.5}[i])
+        m = {"alphaHC": 10.0, "gammaTilde": 0.0021, "R_gamma": 5.0}
+        assert pt_fit_v3._gamma_sc(m, "a") == pytest.approx(0.0021 * 3.3 ** 2,
+                                                            abs=6e-6)
+        assert pt_fit_v3._gamma_sc(m, "b") == pytest.approx(0.0021 * 3.5 ** 2,
+                                                            abs=6e-6)
+        assert pt_fit_v3._gamma_sc({"gammaSC": 0.0105}, "a") == 0.0105
+        # two Gamma~ give two run names; the same Gamma~ gives the same one
+        n1 = pt_fit_v3.run_name("E17.5", "a", m, {"pS": .1, "pR": .2, "pD": .3}, .1, 0)
+        n2 = pt_fit_v3.run_name("E17.5", "a", dict(m, gammaTilde=0.0022),
+                                {"pS": .1, "pR": .2, "pD": .3}, .1, 0)
+        assert n1 != n2
 
     def test_the_run_cap_is_1500_s(self):
         import grid_fit_mechanics_v3 as g

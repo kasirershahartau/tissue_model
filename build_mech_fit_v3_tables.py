@@ -47,7 +47,16 @@ TERMS = ("roundness_ratio", "ablation_ratio", "shrinkage")
 
 
 def point_key(a, g, r):
+    """Fits before 2026-11-29 keyed the raw gammaSC (``gSC=``), later ones the
+    dimensionless Gamma~ (``gT=``, grid_fit_mechanics_v3.point_key)."""
     return "aHC=%.4f|gSC=%.5f|Rg=%.4f" % (a, g, r)
+
+
+def grid_point_key(p):
+    if "gammaTilde" in p:
+        return "aHC=%.4f|gT=%.8f|Rg=%.4f" % (p["alphaHC"], p["gammaTilde"],
+                                              p["R_gamma"])
+    return point_key(p["alphaHC"], p["gammaSC"], p["R_gamma"])
 
 
 def sem(x):
@@ -75,6 +84,7 @@ def runs_row(r):
     row = {"run_folder": r.get("base_run"), "ablation_folder": r.get("ablation_run"),
            "stage": r["stage"], "initial_array": r["initial"],
            "point": r["point"], "failed": bool(r["failed"]),
+           "gammaTilde": r.get("gammaTilde"),
            "gammaSC": r["gammaSC"], "gammaHC": r["gammaHC"], "alphaSC": 1,
            "alphaHC": r["alphaHC"], "R_gamma": r["R_gamma"], "A0": "per cell",
            "p_D": r.get("threshold"),
@@ -122,12 +132,19 @@ def points_table(d, scores):
     targets = scores["targets"]
     for stage in STAGES:
         grid = json.load(open(os.path.join(d, "grid_fit_mechanics_v3_grid_%s%s.json" % (stage, TAG))))
-        coarse = {point_key(p["alphaHC"], p["gammaSC"], p["R_gamma"]) for p in grid["points"]}
+        coarse = {grid_point_key(p) for p in grid["points"]}
+        raw_gsc = {}
+        for r in load_records(d, stage):
+            if r.get("gammaSC") is not None:
+                raw_gsc.setdefault(r["point"], []).append(r["gammaSC"])
         for key, summ in scores["summaries"][stage].items():
             parts = dict(x.split("=") for x in key.split("|"))
             row = {"scan": "coarse" if key in coarse else "fine", "stage": stage,
                    "alphaHC": float(parts["aHC"]), "R_gamma": float(parts["Rg"]),
-                   "gammaSC": float(parts["gSC"]), "A0": "per cell",
+                   "gammaTilde": float(parts["gT"]) if "gT" in parts else None,
+                   "gammaSC": (float(np.mean(raw_gsc[key])) if key in raw_gsc
+                               else float(parts["gSC"]) if "gSC" in parts else None),
+                   "A0": "per cell",
                    "n_sheets": summ.get("n_simulations")}
             terms = scores["per_stage"][stage][key]["terms"]
             for t in TERMS:
@@ -205,7 +222,8 @@ def best_pair_cells(runs, best):
             continue
         raw = r["raw"]
         base = {"run_folder": r["base_run"], "stage": r["stage"],
-                "initial_array": r["initial"], "gammaSC": r["gammaSC"],
+                "initial_array": r["initial"], "gammaTilde": r.get("gammaTilde"),
+                "gammaSC": r["gammaSC"],
                 "gammaHC_ratio": r["R_gamma"], "alphaHC": r["alphaHC"], "A0": "per cell"}
         for i, v in enumerate(raw.get("hc_roundness") or []):
             hc_r.append({**base, "cell_index": i, "cell_type": "HC", "roundness": v})

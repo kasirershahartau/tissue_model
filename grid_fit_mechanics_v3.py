@@ -35,10 +35,15 @@ stage: alpha~_HC, Gamma~_SC, Gamma~_HC. The grid runs on Gamma~_SC and the
 ratio R_gamma = Gamma~_HC / Gamma~_SC (Gamma~_HC is reported): R_gamma < 1
 would make HCs LESS round than SCs, against both stages' data.
 
-THE COARSE GRID (decided 2026-11-22): alpha_HC and R_gamma in {2, 4, 6, 8,
-10}; gammaSC at five values evenly spaced between 0 and twice gammaSC_bar,
-the value Eq. 40 gives when the experimental mean shrinkage is plugged in with
-the initial patterns' data (see :func:`gamma_sc_estimate`).
+THE COARSE GRID (decided 2026-11-29, replacing the 2026-11-22 one): alpha_HC in
+{4, 7, 10, 13, 16}, R_gamma in {3, 5, 7, 9, 11}, and the DIMENSIONLESS
+Gamma~_SC = gammaSC / L0^2 at f x Gamma~_ref, f in {0.9, 1.2, 1.5, 1.8, 2.1},
+Gamma~_ref the Eq. 40 value (the experimental mean shrinkage on the initial
+patterns, :func:`gamma_sc_estimate`) divided by each pattern's L0^2 and
+averaged over BOTH stages, so both stages have the same 125 nodes. Each
+pattern runs at gammaSC_i = Gamma~ L0_i^2 (raw lattice units, equivalent to the
+L0-normalised model). The earlier grid (raw gammaSC, 1/3..5/3 gammaSC_bar,
+alpha_HC, R_gamma 2..10) had both stages' optima at its edges.
 
 PER SIMULATION (one pattern x one grid point):
   1. the pattern's mechanics-only run to steady state (median vertex speed
@@ -88,16 +93,24 @@ import mechanics_scoring as ms
 
 STAGES = ("E17.5", "P0")
 
-# Coarse grid, 5 x 5 x 5. gammaSC is not listed: it is k/6 * 2 * gammaSC_bar
-# for k = 1..5 -- five values evenly spaced strictly inside (0, 2 gammaSC_bar),
-# centred on gammaSC_bar -- with gammaSC_bar from Eq. 40 (gamma_sc_estimate).
-GRID_ALPHA_HC = [2.0, 4.0, 6.0, 8.0, 10.0]
-GRID_R_GAMMA = [2.0, 4.0, 6.0, 8.0, 10.0]
-GAMMA_SC_FRACTIONS = [1 / 3, 2 / 3, 1.0, 4 / 3, 5 / 3]
-# gammaSC values are rounded to this many decimals before use, so the value
-# simulated, the one in the record and the one in the folder name (%.4f, and
-# %.4f in its hash) can never disagree about which point a run belongs to.
+# Coarse grid, 5 x 5 x 5 (decided 2026-11-29, the same for both stages). The
+# third axis is the DIMENSIONLESS contractility Gamma~_SC = gammaSC / L0^2
+# (L0 = the pattern's mean initial perimeter), listed as multiples f of a
+# reference Gamma~_ref(alpha_HC, R_gamma): the mean over BOTH stages and all
+# their patterns of the Eq. 40 value gammaSC_bar_i / L0_i^2 (gamma_sc_estimate).
+# Every pattern of a grid point runs at gammaSC_i = Gamma~ L0_i^2, i.e. at the
+# SAME Gamma~, so a node means one thing in every pattern and both stages share
+# identical nodes. f runs above 1 because both stages' earlier optima sat at
+# f = 1.4-1.7 (the old 1/3..5/3 scan ended at its top edge).
+GRID_ALPHA_HC = [4.0, 7.0, 10.0, 13.0, 16.0]
+GRID_R_GAMMA = [3.0, 5.0, 7.0, 9.0, 11.0]
+GAMMA_SC_FRACTIONS = [0.9, 1.2, 1.5, 1.8, 2.1]
+# The raw gammaSC each pattern is run at is rounded to this many decimals, so
+# the value simulated, the one in the record and the one in the folder name
+# (%.4f, and %.4f in its hash) can never disagree about which point a run
+# belongs to. Gamma~ itself (~1e-3) is rounded to GAMMA_TILDE_DECIMALS.
 GAMMA_SC_DECIMALS = 5
+GAMMA_TILDE_DECIMALS = 8
 GRID = "grid_fit_mechanics_v3_grid_%s%s.json"
 FINE_GRID = "grid_fit_mechanics_v3_finegrid_%s%s.json"
 # The FINE grid: 5 x 5 x 5 centred on the best coarse point (the top-ranked
@@ -186,50 +199,95 @@ def gamma_sc_for_shrinkage(A, L, w, alpha_hc, r_gamma, lam):
     return float(2 * (1 - lam ** 2) * np.sum(alpha * A ** 2) / np.sum(g * L ** 2))
 
 
-def build_grid(stage, initials, alpha_values=None, r_values=None,
-               per_point=True):
-    """The coarse grid for ``stage`` and its provenance.
+_PATTERN_L0 = {}
 
-    ``per_point`` (default) centres the five gammaSC values on the
-    gammaSC_bar of each (alpha_HC, R_gamma); otherwise on ONE gammaSC_bar,
-    the mean over all 25 of them, giving a rectangular box.
+
+def pattern_length_unit(initial):
+    """L0 of an initial array (its mean initial perimeter), cached."""
+    if initial not in _PATTERN_L0:
+        _PATTERN_L0[initial] = initial_array_length_unit(initial)
+    return _PATTERN_L0[initial]
+
+
+def gamma_tilde_estimate(stage, initials, alpha_hc, r_gamma, lam=None):
+    """Eq. 40's gammaSC_bar_i / L0_i^2 on each initial pattern: the
+    DIMENSIONLESS contractility at which the pattern shrinks by the
+    experimental lambda. Returns ``(mean over patterns, per-pattern values)``."""
+    _, per = gamma_sc_estimate(stage, initials, alpha_hc, r_gamma, lam)
+    vals = [g / pattern_length_unit(i) ** 2 for g, i in zip(per, initials)]
+    return float(np.mean(vals)), vals
+
+
+def common_reference(alpha_values=None, r_values=None, n_sheets=10):
+    """Gamma~_ref(alpha_HC, R_gamma): the mean of the two stages' Gamma~_bar
+    over all their patterns, so that both stages get identical grid nodes."""
+    alpha_values = alpha_values or GRID_ALPHA_HC
+    r_values = r_values or GRID_R_GAMMA
+    ref = {}
+    for a in alpha_values:
+        for r in r_values:
+            per_stage = []
+            for stage in STAGES:
+                initials = [initial_morphology_name(i, stage)
+                            for i in range(n_sheets)]
+                per_stage.append(gamma_tilde_estimate(stage, initials, a, r)[0])
+            ref[(a, r)] = float(np.mean(per_stage))
+    return ref
+
+
+def build_grid(stage, initials, alpha_values=None, r_values=None,
+               per_point=True, reference=None):
+    """The coarse grid for ``stage`` and its provenance, as
+    (alpha_HC, Gamma~_SC, R_gamma) triples.
+
+    The Gamma~ nodes are the multiples GAMMA_SC_FRACTIONS of Gamma~_ref of each
+    (alpha_HC, R_gamma): ``reference`` ({(alpha, R): Gamma~_ref}, from
+    :func:`common_reference`, so both stages share nodes) or, without one, this
+    stage's own Gamma~_bar. ``per_point=False`` uses ONE Gamma~_ref, the mean
+    over all pairs, giving a rectangular box.
     """
     alpha_values = alpha_values or GRID_ALPHA_HC
     r_values = r_values or GRID_R_GAMMA
     lam = ms.experimental_targets(stage)["shrinkage"][0]
-    bars = {(a, r): gamma_sc_estimate(stage, initials, a, r, lam)
+    bars = {(a, r): gamma_tilde_estimate(stage, initials, a, r, lam)
             for a in alpha_values for r in r_values}
-    pooled = float(np.mean([m for m, _ in bars.values()]))
+    refs = (dict(reference) if reference is not None
+            else {k: v[0] for k, v in bars.items()})
+    pooled = float(np.mean(list(refs.values())))
     grid, rows = [], []
     for (a, r), (bar, per) in sorted(bars.items()):
-        centre = bar if per_point else pooled
+        centre = refs[(a, r)] if per_point else pooled
         for f in GAMMA_SC_FRACTIONS:
-            grid.append((a, round(f * centre, GAMMA_SC_DECIMALS), r))
-        rows.append({"alphaHC": a, "R_gamma": r, "gammaSC_bar": bar,
-                     "gammaSC_bar_per_pattern": per})
+            grid.append((a, round(f * centre, GAMMA_TILDE_DECIMALS), r))
+        rows.append({"alphaHC": a, "R_gamma": r, "gammaTilde_bar": bar,
+                     "gammaTilde_ref": centre,
+                     "gammaTilde_bar_per_pattern": per})
     info = {"stage": stage, "lambda_exp": lam, "per_point": per_point,
-            "pooled_gammaSC_bar": pooled, "fractions": GAMMA_SC_FRACTIONS,
-            "initials": list(initials), "bars": rows,
-            "points": [{"alphaHC": a, "gammaSC": g, "R_gamma": r}
+            "reference": "common" if reference is not None else "stage",
+            "pooled_gammaTilde_ref": pooled, "fractions": GAMMA_SC_FRACTIONS,
+            "initials": list(initials),
+            "length_units": {i: pattern_length_unit(i) for i in initials},
+            "bars": rows,
+            "points": [{"alphaHC": a, "gammaTilde": g, "R_gamma": r}
                        for a, g, r in grid]}
     return grid, info
 
 
 def coarse_spacing(stage, centre):
     """The coarse grid's step in each parameter at ``centre``:
-    (alpha_HC step, gammaSC step, R_gamma step). The gammaSC step is the one
-    of the centre's own (alpha_HC, R_gamma) pair -- gammaSC_bar / 3 -- read
-    from the coarse grid's record, since it differs from pair to pair."""
+    (alpha_HC step, Gamma~ step, R_gamma step). The Gamma~ step is the one of
+    the centre's own (alpha_HC, R_gamma) pair -- Gamma~_ref x the fraction
+    step -- read from the coarse grid's record, since it differs from pair
+    to pair."""
     a, g, r = centre
     with open(os.path.join(RESULTS_DIR, GRID % (stage, TAG))) as fh:
         info = json.load(fh)
     alphas = sorted({row["alphaHC"] for row in info["bars"]})
     rs = sorted({row["R_gamma"] for row in info["bars"]})
-    bar = next(row["gammaSC_bar"] for row in info["bars"]
+    ref = next(row["gammaTilde_ref"] for row in info["bars"]
                if abs(row["alphaHC"] - a) < 1e-9 and abs(row["R_gamma"] - r) < 1e-9)
-    centre_bar = info["pooled_gammaSC_bar"] if not info["per_point"] else bar
     f = info["fractions"]
-    return (float(np.diff(alphas).min()), float((f[1] - f[0]) * centre_bar),
+    return (float(np.diff(alphas).min()), float(np.diff(f).min() * ref),
             float(np.diff(rs).min()))
 
 
@@ -261,14 +319,14 @@ def build_fine_grid(stage, centre):
         for j in offsets[1]:
             for k in offsets[2]:
                 grid.append((round(centre[0] + i * fine[0], 6),
-                             round(centre[1] + j * fine[1], GAMMA_SC_DECIMALS),
+                             round(centre[1] + j * fine[1], GAMMA_TILDE_DECIMALS),
                              round(centre[2] + k * fine[2], 6)))
-    names = ("alphaHC", "gammaSC", "R_gamma")
+    names = ("alphaHC", "gammaTilde", "R_gamma")
     info = {"stage": stage, "centre": dict(zip(names, centre)),
             "coarse_steps": dict(zip(names, steps)),
             "fine_steps": dict(zip(names, fine)),
             "offsets": dict(zip(names, offsets)),
-            "points": [{"alphaHC": a, "gammaSC": g_, "R_gamma": r}
+            "points": [{"alphaHC": a, "gammaTilde": g_, "R_gamma": r}
                        for a, g_, r in grid]}
     return grid, info
 
@@ -277,7 +335,7 @@ def coarse_point_keys(stage):
     """The coarse grid's point keys and patterns, from its own record."""
     with open(os.path.join(RESULTS_DIR, GRID % (stage, TAG))) as fh:
         info = json.load(fh)
-    keys = [point_key(p["alphaHC"], p["gammaSC"], p["R_gamma"])
+    keys = [point_key(p["alphaHC"], p["gammaTilde"], p["R_gamma"])
             for p in info["points"]]
     return keys, list(info["initials"])
 
@@ -332,8 +390,10 @@ def check_fine_grid_unchanged(stage, info):
                                         old["centre"]))
 
 
-def point_key(alpha_hc, gamma_sc, r_gamma):
-    return "aHC=%.4f|gSC=%.5f|Rg=%.4f" % (alpha_hc, gamma_sc, r_gamma)
+def point_key(alpha_hc, gamma_tilde, r_gamma):
+    """``aHC=..|gT=..|Rg=..``: gT is the dimensionless Gamma~_SC (~1e-3, hence
+    8 decimals). Fits before 2026-11-29 keyed the raw gammaSC as ``gSC=``."""
+    return "aHC=%.4f|gT=%.8f|Rg=%.4f" % (alpha_hc, gamma_tilde, r_gamma)
 
 
 def ablation_targets(stage, initials, refresh=False):
@@ -542,23 +602,27 @@ def simulate(stage, initials, grid, workers, dry_run=False):
     targets = ablation_targets(stage, initials)
     done = {(r["point"], r["initial"]) for r in load_records(stage)}
     tasks, meta = [], {}
-    for alpha_hc, gamma_sc, r_gamma in grid:
-        key = point_key(alpha_hc, gamma_sc, r_gamma)
+    for alpha_hc, gamma_tilde, r_gamma in grid:
+        key = point_key(alpha_hc, gamma_tilde, r_gamma)
         for initial in initials:
             if (key, initial) in done:
                 continue
             t = targets[initial]
             task_key = "%s @ %s" % (key, initial)
+            # every pattern at the SAME dimensionless Gamma~: the run's raw
+            # lattice-unit gammaSC is Gamma~ L0^2 of that pattern
+            gamma_sc = round(gamma_tilde * pattern_length_unit(initial) ** 2,
+                             GAMMA_SC_DECIMALS)
             tasks.append((task_key, build_task(stage, initial, alpha_hc,
                                                gamma_sc, r_gamma, t["ids"],
                                                t["threshold"])))
             meta[task_key] = (key, initial, t["threshold"],
-                              {"alphaHC": alpha_hc, "gammaSC": gamma_sc,
-                               "R_gamma": r_gamma,
+                              {"alphaHC": alpha_hc, "gammaTilde": gamma_tilde,
+                               "gammaSC": gamma_sc, "R_gamma": r_gamma,
                                "gammaHC": gamma_sc * r_gamma},
                               tasks[-1][1])
     # Two grid points must never share a run folder: the folder name holds
-    # gammaSC at 4 decimals and alpha/R at 2, so a too-fine grid would make
+    # gammaSC (Gamma~ L0^2 of the pattern) at 4 decimals and alpha/R at 2, so a too-fine grid would make
     # reuse_existing_run hand one point's runs to another. Refuse it.
     from mechanics_eval import base_run_name
     names = {}
@@ -646,8 +710,8 @@ def re_extract(stage):
                     type_by="delta_level", threshold=rec["threshold"],
                     post_ablation_frame=-1,
                     require_ablated_removed=ABLATION_STOP == "removed")
-                params = {k: rec[k] for k in ("alphaHC", "gammaSC", "R_gamma",
-                                              "gammaHC")}
+                params = {k: rec[k] for k in ("alphaHC", "gammaTilde", "gammaSC",
+                                              "R_gamma", "gammaHC") if k in rec}
                 new = record_from_terms(stage, rec["point"], params,
                                         rec["initial"], rec["threshold"], terms)
             fh.write(json.dumps(new) + "\n")
@@ -698,7 +762,8 @@ def replay(stage, key, initial, source_dir):
     print("replaying %s @ %s (%s) with seeds %s" % (key, initial, stage, seeds),
           flush=True)
     terms = _evaluate_mechanics_for_sheet(task)
-    params = {k: rec[k] for k in ("alphaHC", "gammaSC", "R_gamma", "gammaHC")}
+    params = {k: rec[k] for k in ("alphaHC", "gammaTilde", "gammaSC", "R_gamma",
+                                  "gammaHC") if k in rec}
     new = record_from_terms(stage, key, params, initial, rec["threshold"],
                             terms, task=task)
     with open(os.path.join(RESULTS_DIR, RECORDS % (stage, TAG + REPLAY_TAG)),
@@ -794,12 +859,13 @@ def main():
                     help="6 on this box: D: is an HDD")
     ap.add_argument("--alpha-hc", dest="alpha_hc", type=float, nargs="+",
                     default=GRID_ALPHA_HC)
-    ap.add_argument("--gamma-sc", dest="gamma_sc", type=float, nargs="+",
+    ap.add_argument("--gamma-tilde", dest="gamma_sc", type=float, nargs="+",
                     default=None,
-                    help="explicit gammaSC values (e.g. a verification point); "
+                    help="explicit DIMENSIONLESS Gamma~_SC values (e.g. a "
+                         "verification point; each pattern runs at Gamma~ L0^2); "
                          "by default they come from Eq. 40 (build_grid)")
     ap.add_argument("--pooled-gamma-sc", dest="pooled", action="store_true",
-                    help="one gammaSC_bar for all (alphaHC, R_gamma) -- a "
+                    help="one Gamma~_ref for all (alphaHC, R_gamma) -- a "
                          "rectangular box -- instead of one per pair")
     ap.add_argument("--r-gamma", dest="r_gamma", type=float, nargs="+",
                     default=GRID_R_GAMMA)
@@ -866,25 +932,31 @@ def main():
                 json.dump(info, fh, indent=1)
             print("%s: fine grid around %s (best pair J_mech %.4g), steps %s"
                   % (stage, info["centre"], best["J_mech"], info["fine_steps"]))
-        elif a.gamma_sc:
+        elif a.gamma_sc:      # explicit Gamma~ values
             grid = [(x, g, r) for x in a.alpha_hc for g in a.gamma_sc
                     for r in a.r_gamma]
         else:
+            # both stages share identical nodes: Gamma~_ref is the mean over
+            # BOTH stages' patterns (not with a custom --initials subset)
+            reference = (None if a.initials else
+                         common_reference(a.alpha_hc, a.r_gamma, a.n_sheets))
             grid, info = build_grid(stage, initials, a.alpha_hc, a.r_gamma,
-                                    per_point=not a.pooled)
+                                    per_point=not a.pooled,
+                                    reference=reference)
             # The grid's derivation travels with the fit's records.
             with open(os.path.join(RESULTS_DIR, GRID % (stage, TAG)), "w") as fh:
                 json.dump(info, fh, indent=1)
-            print("%s: lambda_exp %.4f; gammaSC_bar %s (pooled %.5f)"
+            print("%s: lambda_exp %.4f; Gamma~_ref %s (%s, pooled %.6f)"
                   % (stage, info["lambda_exp"],
                      "per (alphaHC, R_gamma)" if not a.pooled else "pooled",
-                     info["pooled_gammaSC_bar"]))
+                     info["reference"], info["pooled_gammaTilde_ref"]))
             for row in info["bars"]:
-                print("   alphaHC %4.1f  R_gamma %4.1f  gammaSC_bar %.5f  "
-                      "(patterns %.5f-%.5f)"
-                      % (row["alphaHC"], row["R_gamma"], row["gammaSC_bar"],
-                         min(row["gammaSC_bar_per_pattern"]),
-                         max(row["gammaSC_bar_per_pattern"])))
+                print("   alphaHC %4.1f  R_gamma %4.1f  Gamma~_ref %.6f  "
+                      "(own %.6f; patterns %.6f-%.6f)"
+                      % (row["alphaHC"], row["R_gamma"], row["gammaTilde_ref"],
+                         row["gammaTilde_bar"],
+                         min(row["gammaTilde_bar_per_pattern"]),
+                         max(row["gammaTilde_bar_per_pattern"])))
         simulate(stage, initials, grid, a.workers, dry_run=a.dry_run)
 
 
