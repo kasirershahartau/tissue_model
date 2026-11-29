@@ -8,6 +8,8 @@ _scores.json, the grid files) plus the experimental data for the experiment
 sheets; it never touches a run folder.
 
 SHEETS (the phase-1 ones, "mechanics_tables (figure E6)", plus two):
+  info              what this workbook is: the fit's tag, ablation rule, code
+                    commit, counts and best pair
   runs              one row per simulation (pattern x grid point x stage): its
                     parameters and every measured term. *_sem here is the spread
                     over CELLS within that run.
@@ -75,7 +77,8 @@ def runs_row(r):
            "point": r["point"], "failed": bool(r["failed"]),
            "gammaSC": r["gammaSC"], "gammaHC": r["gammaHC"], "alphaSC": 1,
            "alphaHC": r["alphaHC"], "R_gamma": r["R_gamma"], "A0": "per cell",
-           "p_D": r.get("threshold")}
+           "p_D": r.get("threshold"),
+           "ablation_rule": r.get("ablation_rule")}
     if r["failed"]:
         return row
     n_hc, n_sc = len(hc), len(sc)
@@ -167,6 +170,34 @@ def experiment_tables(scores):
     return pd.DataFrame(unit_rows), pd.DataFrame(summ_rows)
 
 
+def info_table(d, scores, runs_df):
+    """A key/value sheet saying what this workbook is, so it cannot be mixed up
+    with the table of another fit."""
+    commit = ""
+    for name in ("CODE_COMMIT%s" % TAG, "CODE_COMMIT"):
+        path = os.path.join(d, name)
+        if os.path.isfile(path):
+            commit = open(path).read().strip()
+            break
+    b = scores["ranked_pairs"][0]
+    rules = sorted(set(runs_df["ablation_rule"].dropna())) if "ablation_rule" in runs_df else []
+    rows = [("fit tag", TAG or "(none)"),
+            ("ablation rule(s) in the runs sheet", ", ".join(rules) or "(not recorded: the removal-stop fit)"),
+            ("code commit", commit),
+            ("simulations (runs sheet)", len(runs_df)),
+            ("failed simulations", int(runs_df["failed"].sum())),
+            ("simulations with an ablation ratio",
+             int(runs_df["ablation_ratio_mean"].notna().sum()) if "ablation_ratio_mean" in runs_df else 0),
+            ("best pair J_mech", b["J_mech"]),
+            ("best E17.5 point", b["E17.5"]), ("best E17.5 J", b["J_E17.5"]),
+            ("best P0 point", b["P0"]), ("best P0 J", b["J_P0"]),
+            ("best pair stress chi2", b["chi2_stress"]),
+            ("n-sigma", "(model mean - experiment mean) / sqrt(SEM_model^2 + SEM_exp^2); SEM_model over runs"),
+            ("shrinkage", "lambda = 1 - cut shrinkage / 100"),
+            ("per-cell sheets", "the runs of the best pair only (Excel's row limit); cell_index replaces face_id")]
+    return pd.DataFrame(rows, columns=["item", "value"])
+
+
 def best_pair_cells(runs, best):
     hc_r, sc_r, hc_a, sc_a = [], [], [], []
     for r in runs:
@@ -212,6 +243,7 @@ def main(argv=None):
     cells = best_pair_cells([r for s in STAGES for r in recs[s]], best)
     exp_units, exp_summary = experiment_tables(scores)
     with pd.ExcelWriter(out, engine="openpyxl") as xw:
+        info_table(d, scores, runs).to_excel(xw, sheet_name="info", index=False)
         runs.to_excel(xw, sheet_name="runs", index=False)
         points.to_excel(xw, sheet_name="points", index=False)
         pairs.to_excel(xw, sheet_name="pairs", index=False)
