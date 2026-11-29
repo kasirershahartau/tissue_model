@@ -27,6 +27,15 @@ The measured stress-over-viscosity ratio of the two stages is therefore
 exactly sigma~_E / sigma~_P whenever both stages share mu~ (the code uses 1)
 and gamma_R -- no assumption about alpha_SC or Lbar across stages is needed.
 
+THE STRESS IS MADE DIMENSIONLESS HERE (2026-11-29). The simulations run in
+lattice units: every array sits in the same periodic box, so its mean
+perimeter L0 -- the SI's Lbar -- is set by its cell count (3.45 on the E17.5
+arrays, 3.33 on the P0 ones). :func:`isotropic_stress` is therefore sigma in
+lattice units, and sigma~ = sigma / (alpha_SC L0^2) needs each simulation's
+own L0, which the records carry as ``length_unit``. Comparing the raw values
+instead overstated the E17.5/P0 ratio by (3.45/3.33)^2 ~ 7%. The other three
+observables are ratios of like quantities and need no unit.
+
     J_stage = chi^2_roundness + chi^2_abl-area + chi^2_shrinkage
     J_mech  = J_E17.5 + J_P0 + chi^2_stress                       (Eq. 38)
 
@@ -113,13 +122,41 @@ def shrinkage_lambda_squared(face_df):
 
 
 def isotropic_stress(face_df):
-    """Eq. 36: sigma~ = dE/dA_tot at lambda = 1,
+    """Eq. 36: sigma = dE/dA_tot at lambda = 1, IN LATTICE UNITS,
 
         sum(2 alpha A (A - A0) + Gamma L^2) / (2 sum(A)).
+
+    :func:`dimensionless_stress` turns it into the SI's sigma~.
     """
     A, L, A0, alpha, gamma = _mechanical_arrays(face_df)
     return float(np.sum(2 * alpha * A * (A - A0) + gamma * L ** 2)
                  / (2 * np.sum(A)))
+
+
+def dimensionless_stress(stress, length_unit, alpha_sc=1.0):
+    """sigma~ = sigma / (alpha_SC L0^2): the stress with every length in
+    units of the mean initial perimeter L0 (``length_unit``) and the energy
+    in units of alpha_SC L0^4. alpha_SC is 1 in every fit run."""
+    if stress is None:
+        return None
+    if length_unit is None or not np.isfinite(length_unit) or length_unit <= 0:
+        raise ValueError("a stress needs its run's length unit L0, got %r"
+                         % (length_unit,))
+    return float(stress) / (float(alpha_sc) * float(length_unit) ** 2)
+
+
+def record_stress(record):
+    """The dimensionless stress of one per-simulation record. Its ``stress``
+    is in lattice units; a record that has one but no ``length_unit`` is
+    refused, so a raw value can never be scored as sigma~."""
+    stress = record.get("stress")
+    if stress is None:
+        return None
+    if "length_unit" not in record:
+        raise ValueError("record has a stress but no length_unit (L0); fill "
+                         "it in before scoring (grid_fit_mechanics_v3."
+                         "load_records does)")
+    return dimensionless_stress(stress, record["length_unit"])
 
 
 # --------------------------------------------------------------------------- #
@@ -199,7 +236,9 @@ def stage_summary(records):
     """Model mean/SEM per observable over one grid point's simulations.
 
     ``records`` are per-simulation dicts with ``roundness_ratio``,
-    ``ablation_ratio``, ``lambda_squared`` and ``stress`` (any may be None).
+    ``ablation_ratio``, ``lambda_squared`` and ``stress`` (any may be None),
+    plus ``length_unit`` wherever there is a stress: the stress summarised
+    is the dimensionless sigma~ (:func:`record_stress`).
     Shrinkage is summarised as lambda_model = sqrt(lambda^2) and flagged
     ``rejected`` when any simulation has lambda^2 <= 0.
     """
@@ -214,7 +253,7 @@ def stage_summary(records):
         "shrinkage": mean_sem(lam),
         "shrinkage_rejected": bool(rejected),
         "n_lambda_sq_nonpositive": int(sum(x <= 0 for x in lam_sq)),
-        "stress": mean_sem([r.get("stress") for r in recs]),
+        "stress": mean_sem([record_stress(r) for r in recs]),
         "n_simulations": len(recs),
     }
 

@@ -59,6 +59,10 @@ def terms_from_runs(base_name, ablation_name=None, ablated_labels=None,
                                require_ablated_removed=require_ablated_removed)
     terms = extract_model_mechanics(
         base_name, type_by=type_by, threshold=threshold, **ablation_kwargs)
+    # The run's length unit L0 (mean initial perimeter), which the stress
+    # needs to be made dimensionless (mechanics_scoring.dimensionless_stress).
+    from run_model import _recorded_L0
+    terms["length_unit"] = _recorded_L0(base_name)
     # Provenance for the per-simulation record: which runs, which cells.
     terms["base_run"] = base_name
     terms["ablation_run"] = ablation_name or None

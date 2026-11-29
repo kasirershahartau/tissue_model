@@ -443,7 +443,9 @@ def record_from_terms(stage, key, params, initial, threshold, terms, task=None):
         "n_sc_neighbours": (None if terms.get("sc_ablation") is None
                             else int(len(terms["sc_ablation"]))),
         "lambda_squared": terms.get("lambda_squared"),
+        # sigma in LATTICE units, and the run's L0 that makes it sigma~
         "stress": terms.get("stress"),
+        "length_unit": terms.get("length_unit"),
         "ablated_removed": terms.get("ablated_removed"),
         "base_run": terms.get("base_run"),
         "ablation_run": terms.get("ablation_run"),
@@ -483,13 +485,56 @@ def _raw_data(terms):
     return raw
 
 
-def load_records(stage):
+def load_records(stage, with_length_units=False):
+    """The stage's per-simulation records, as written.
+
+    ``with_length_units`` (the scoring paths): every record with a stress
+    also gets its ``length_unit``. Records written before 2026-11-29 carry
+    none; it is filled in from the base run's l0.txt (what the run itself
+    used) or, when the run folder is not in this results dir, measured on the
+    initial array the same way the run measures it. The stress is scored
+    dimensionless (mechanics_scoring.record_stress), so it needs one. The
+    other callers (the done-set, re-extract) leave records as they are."""
     path = os.path.join(RESULTS_DIR, RECORDS % (stage, TAG))
     out = []
     if os.path.isfile(path):
         with open(path) as fh:
             out = [json.loads(line) for line in fh if line.strip()]
+    if with_length_units:
+        for rec in out:
+            if rec.get("length_unit") is None and rec.get("stress") is not None:
+                rec["length_unit"] = record_length_unit(rec)
     return out
+
+
+_LENGTH_UNITS = {}
+
+
+def record_length_unit(rec):
+    """L0 of a record's simulation: its base run's recorded value, else the
+    mean cell perimeter of its initial array (cached per run / array)."""
+    from run_model import _recorded_L0
+    run_name = rec.get("base_run")
+    if run_name and os.path.isfile(os.path.join(RESULTS_DIR, run_name, "l0.txt")):
+        key = ("run", run_name)
+        if key not in _LENGTH_UNITS:
+            _LENGTH_UNITS[key] = _recorded_L0(run_name)
+        return _LENGTH_UNITS[key]
+    key = ("initial", rec["initial"])
+    if key not in _LENGTH_UNITS:
+        _LENGTH_UNITS[key] = initial_array_length_unit(rec["initial"])
+    return _LENGTH_UNITS[key]
+
+
+def initial_array_length_unit(initial):
+    """The mean cell perimeter of an initial array's first frame -- the L0 a
+    run started from it measures (InnerEarModel.get_average_face_perimeter)."""
+    from post_processing import load_history_file
+    h = load_history_file(initial)
+    sheet = h.retrieve(float(np.min(h.time_stamps)))
+    sheet.arrange_sheet_from_history()
+    sheet.geom.update_all(sheet)
+    return float(np.average(sheet.face_df["perimeter"].values))
 
 
 def simulate(stage, initials, grid, workers, dry_run=False):
@@ -554,7 +599,7 @@ def simulate(stage, initials, grid, workers, dry_run=False):
 # What a re-extraction or a replay must reproduce: the observables, the cells,
 # the seeds and the raw data the score is computed from.
 COMPARED_FIELDS = ("failed", "roundness_ratio", "ablation_ratio",
-                   "lambda_squared", "stress", "n_hc_neighbours",
+                   "lambda_squared", "stress", "length_unit", "n_hc_neighbours",
                    "n_sc_neighbours", "ablated_removed", "ablated_ids",
                    "ablated_labels", "base_seed", "ablation_seed", "raw")
 REEXTRACT_TAG = "_reextract"
@@ -674,7 +719,7 @@ def replay(stage, key, initial, source_dir):
 def summaries(stage, keys=None):
     """Model mean/SEM per grid point; ``keys`` limits it to those points."""
     by_point = {}
-    for rec in load_records(stage):
+    for rec in load_records(stage, with_length_units=True):
         if keys is not None and rec["point"] not in keys:
             continue
         by_point.setdefault(rec["point"], []).append(
@@ -700,12 +745,14 @@ def score(top=10):
     # traced to the patterns that drive it.
     simulations = {}
     for s in STAGES:
-        for rec in load_records(s):
+        for rec in load_records(s, with_length_units=True):
             entry = {k: rec.get(k) for k in (
                 "initial", "failed", "base_run", "ablation_run", "base_seed",
                 "ablation_seed", "roundness_ratio", "ablation_ratio",
                 "n_hc_neighbours", "n_sc_neighbours", "lambda_squared",
-                "stress", "ablated_removed", "ablated_ids")}
+                "stress", "length_unit", "ablated_removed", "ablated_ids")}
+            entry["stress_tilde"] = (None if rec.get("failed")
+                                     else ms.record_stress(rec))
             # the means, counts and sums only; the per-cell lists stay in
             # the JSONL records, which are the archive
             raw = rec.get("raw") or {}
@@ -719,7 +766,8 @@ def score(top=10):
             if not rec.get("failed"):
                 entry["score"] = ms.simulation_chi2(rec, targets[s])
             simulations.setdefault(s, {}).setdefault(rec["point"], []).append(entry)
-    out = {"targets": targets, "summaries": points, "per_stage": per_stage,
+    out = {"stress_unit": "sigma / (alpha_SC L0^2), L0 = mean initial perimeter",
+           "targets": targets, "summaries": points, "per_stage": per_stage,
            "simulations": simulations,
            "ranked_pairs": ranked[:200], "n_pairs": len(ranked)}
     path = os.path.join(RESULTS_DIR, SCORES % TAG)

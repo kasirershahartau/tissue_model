@@ -28,6 +28,11 @@ Two changes from the phase-1 hybrid model (decided 2026-11-25):
    differentiation events within [t0, t0 + 40]: 48 h of live imaging at
    gamma_R = ln 2 / 0.85 h is 39.1 time units, rounded to 40.
 
+3. A DIMENSIONLESS STRESS GATE (2026-11-29). The gate reads the face stress
+   with every length in units of the mean initial perimeter L0, as the SI
+   does: sum T l / (alpha_SC L0^4) (``STRESS_UNIT``). pT is therefore in those
+   units, and is NOT comparable with a phase-1 pT, which was in lattice units.
+
 THE OBJECTIVE is J_patterns summed over the stages, score1 + score2 of
 :func:`post_processing.compare_full_model_differentiation_to_experiments`
 (J_initial and J_diff, SI Eq. 45), with each array's repeats averaged before
@@ -94,6 +99,12 @@ RELAX_THRESHOLD = 1e-3
 MAX_RELAXATION_TIME = 100.0
 #: U(0, x) initial Notch, Delta and repressor levels, SI 5.
 INITIAL_LI_LEVEL = 0.01
+#: The mechanosensitive gate reads the SI's DIMENSIONLESS face stress, every
+#: length in units of the mean initial perimeter L0: sum T l / (alpha_SC L0^4)
+#: (run(dimensionless_stress=True)). Phase 1 divided by L0 only, which left
+#: it in lattice units -- ~L0^3 = 40x larger, and ~11% larger at E17.5 than
+#: at P0 just from the arrays' length scales, which one shared pT cannot absorb.
+STRESS_UNIT = "alpha_SC*L0^4"
 N_ARRAYS = 10
 N_REPEATS = 3
 PREFIX = "hyb3"
@@ -120,6 +131,7 @@ def _canonical(stage, initial, mech, li, pt, repeat):
                                               MAX_RELAXATION_TIME],
         "init_li": INITIAL_LI_LEVEL, "hill": HILL_EXPONENT,
         "rates": [TAU_N, TAU_D, BETA], "a0": "per_cell",
+        "stress_unit": STRESS_UNIT,
     }, sort_keys=True)
 
 
@@ -160,6 +172,7 @@ def run_one(task):
         run(m["gammaSC"], m["R_gamma"], m["alphaHC"], task["pt"],
             initial_sheet_name=task["initial"], name=task["name"],
             stress_dependent=task["pt"] > 0,
+            dimensionless_stress=True,
             li_interval=LI_INTERVAL, t_end=task["t_end"],
             max_relaxation_time=MAX_RELAXATION_TIME,
             quasi_static_threshold=RELAX_THRESHOLD,

@@ -13,8 +13,10 @@ contact) per cycle, each with a ``time`` column:
 A row is written for every cycle, on the RELAXED tissue, just before that
 cycle's lateral-inhibition step -- the state a cycle frame of the archive
 holds. ``face_stress`` is ``InnerEarModel.get_face_stress`` over the
-lateral-inhibition model's stress effectors, NOT divided by L0 (the
-mechanosensitivity gate divides it by ``length_normalization_factor``).
+lateral-inhibition model's stress effectors, in lattice units and NOT
+normalised: the mechanosensitivity gate divides it by
+``LateralInhibitionModel.stress_scale()`` -- L0 in phase 1, alpha_SC L0^4 with
+``dimensionless_stress`` (every pT fit v3 run). L0 is in the run's l0.txt.
 
 :class:`CycleHistory` reads the file back behind the two calls the scoring
 makes on a history -- ``time_stamps`` and ``retrieve(t)`` -- and each

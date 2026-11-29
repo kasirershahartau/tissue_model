@@ -16,6 +16,9 @@ change merely because the tissue was built at a different scale.
 PHASE 1 vs PHASE 2. L0 normalises TWO things here and nothing else: the contact
 coupling below (the ``L0 / perimeter`` factor) and the face stress that feeds
 the mechanosensitive gate. It does NOT rescale every length in the equations.
+The phase-1 gate divides the face stress by L0 only, which leaves it in
+lattice units; ``dimensionless_stress=True`` divides by alpha_SC L0^4 instead,
+the SI's dimensionless stress (lengths in units of the mean perimeter).
 Measuring all lengths in units of the mean perimeter -- which separates the
 length UNIT from the physical lateral-inhibition length
 
@@ -74,6 +77,15 @@ HISTORICAL_LI_RATES = (1.0, 1.0, 1.0)            # (tau_N, tau_D, beta~)
 
 
 class LateralInhibitionModel:
+    def stress_scale(self):
+        """What the mechanosensitive gate divides the face stress
+        (sum_e T_e l_e, lattice units) by: L0 in phase 1, alpha_SC L0^4 with
+        ``dimensionless_stress`` (see __init__)."""
+        L0 = self.length_normalization_factor
+        if self.dimensionless_stress:
+            return self.alpha_sc * L0 ** 4
+        return L0
+
     def __init__(self, model, l=HILL_EXPONENT, m=HILL_EXPONENT, betaN=1, betaD=1,
                  inhibition=False,
                  notch_repressor_degradation_ratio=TAU_N, length_normalization_factor=1,
@@ -81,8 +93,21 @@ class LateralInhibitionModel:
                  delta_repressor_degradation_ratio=TAU_D,
                  notch_delta_production_ratio=BETA,
                  stress_effectors=None, mechanosensitivity=0, stress_shift=0.0,
-                 stress_hill_exponent=None, l0_ratio=1.0):
+                 stress_hill_exponent=None, l0_ratio=1.0,
+                 dimensionless_stress=False, alpha_sc=1.0):
         self.model = model
+        # The unit the mechanosensitive gate reads the face stress in. False
+        # (phase 1, the default, bit-identical to every archived run): face
+        # stress / L0, which still carries the lattice unit -- the face stress
+        # sum_e T_e l_e is an ENERGY, so measured with lengths in units of L0
+        # and energies in alpha_SC L0^4 it is sum T l / (alpha_SC L0^4), and the
+        # phase-1 value is L0^3 alpha_SC times that (a factor ~40, and ~11%
+        # larger on the E17.5 arrays than the P0 ones). True: the SI's
+        # dimensionless stress, every length in units of the mean initial
+        # perimeter L0. Computed on use (stress_scale), so a resume that restores
+        # L0 exactly also restores the scale.
+        self.dimensionless_stress = bool(dimensionless_stress)
+        self.alpha_sc = float(alpha_sc)
         # General parameters
         self.inhibition = inhibition
         self.l = l
@@ -224,7 +249,7 @@ class LateralInhibitionModel:
 
                 delta_production = self.decreasing_hill(repressor_level, self.repressor_sensitivity)
                 if self.mechanosensitivity > 0:
-                    face_stress = face_data.stress.to_numpy() / self.length_normalization_factor
+                    face_stress = face_data.stress.to_numpy() / self.stress_scale()
                     delta_production = delta_production * self.increasing_hill(
                             np.maximum(face_stress - self.stress_shift, 0), self.mechanosensitivity,
                             self.stress_hill_exponent)

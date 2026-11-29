@@ -459,7 +459,7 @@ class InnerEarModel:
                  initial_notch_delta_level=None,
                  length_normalization_factor=None, l0_ratio=1.0,
                  random_area_stage=None, uniform_delta_level=None,
-                 preferred_area_per_cell=False):
+                 preferred_area_per_cell=False, dimensionless_stress=False):
         # Setting class constants
         self.CELL_TYPES = ['SC', 'HC']
         self.DIMENSIONS = ['2D']
@@ -577,7 +577,10 @@ class InnerEarModel:
             notch_delta_production_ratio=notch_delta_production_ratio,
             stress_effectors=stress_effectors, mechanosensitivity=mechanosensitivity,
             stress_shift=stress_shift, stress_hill_exponent=stress_hill_exponent,
-            l0_ratio=self.l0_ratio)
+            l0_ratio=self.l0_ratio,
+            # the gate's stress unit; alpha_SC is the energy scale it needs
+            dimensionless_stress=dimensionless_stress,
+            alpha_sc=float(elasticity['SC']))
         # If ``sheet`` came in with LI columns already populated
         # (typical of a sheet retrieved from HDF5 history), those
         # values are preserved by ``initialize_notch_delta``;

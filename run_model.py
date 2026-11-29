@@ -247,12 +247,15 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
                            ablation_stop="steady",
                            li_rates=(TAU_N, TAU_D, BETA),
                            li_interval=None, max_relaxation_time=None,
-                           steady_state_near_ablation=False):
+                           steady_state_near_ablation=False,
+                           dimensionless_stress=False):
     """Build a SHORT, deterministic, collision-resistant results-folder name.
 
     ``li_interval`` (time-scale separation) is a different coupling of the
     same equations, so it gets its own readable tag (``_tss<interval>``) and
     hash entry, and so does a relaxation cap; None keeps every older name.
+    ``dimensionless_stress`` (the gate's stress in SI units) likewise gets
+    ``_sdim``; False keeps every older name.
 
     The previous scheme embedded the full ``initial_sheet_name`` verbatim::
 
@@ -393,7 +396,9 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
         canonical += "|tss=%.6g" % float(li_interval)
         if max_relaxation_time is not None:
             canonical += "|relaxcap=%.6g" % float(max_relaxation_time)
-    digest = hashlib.md5(canonical.encode("utf-8")).hexdigest()[:10]
+    if dimensionless_stress:
+        canonical += "|sdim=1"
+    digest =hashlib.md5(canonical.encode("utf-8")).hexdigest()[:10]
     name = "fit_gSC%.4f_gHC%.2f_aHC%.2f_ps%.2f" % (
         gammaSC, gammaHC_ratio, alphaHC_ratio, psigma,
     )
@@ -426,6 +431,8 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
         name += "_h%d" % int(hill_exponent)
     if li_interval is not None:
         name += "_tss%g" % float(li_interval)
+    if dimensionless_stress:
+        name += "_sdim"
     # Self-describing tag for the type-dependent shape index (HC/SC split).
     if hc_shape_index is not None or sc_shape_index is not None:
         name += "_p0hc%.2f_p0sc%.2f" % (
@@ -665,12 +672,20 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         steady_state_statistic="max", hill_exponent=HILL_EXPONENT,
         ablation_stop="steady", tau_n=TAU_N, tau_d=TAU_D, beta=BETA,
         fit_outputs_only=False, li_interval=None, max_relaxation_time=None,
-        steady_state_near_ablation=False):
+        steady_state_near_ablation=False, dimensionless_stress=False):
     """Run a simulation; optionally resume an interrupted one OR
     fork a fresh one from a chosen snapshot of an existing archive.
 
     Parameters
     ----------
+    dimensionless_stress : bool, default False
+        The unit of the stress the mechanosensitive gate reads (only matters
+        with ``stress_dependent``). False is phase 1: face stress / L0, which
+        is still in lattice units. True is the SI's dimensionless stress,
+        face stress / (alpha_SC L0^4) -- every length in units of the mean
+        initial perimeter L0 (see LateralInhibitionModel.stress_scale). A
+        different gate, so it is folded into the folder name (``_sdim``) and
+        a folder recorded with the other unit is refused.
     li_interval : float, optional
         TIME-SCALE SEPARATION between mechanics and Notch signalling (see
         ``IVPSolver.solve``). Each cycle relaxes the mechanics, lateral
@@ -972,6 +987,7 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             li_rates=(tau_n, tau_d, beta),
             li_interval=li_interval, max_relaxation_time=max_relaxation_time,
             steady_state_near_ablation=steady_state_near_ablation,
+            dimensionless_stress=dimensionless_stress,
         )
     elif ablated_cells is not None and len(ablated_cells) > 0:
         # Caller supplied an explicit ``name`` AND an ablation list: keep the
@@ -1248,6 +1264,17 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                     "differs, so the two runs are different models and must "
                     "not be reused, resumed or returned in each other's place."
                     % (results_dir, _rec_li, li_interval))
+            # The gate's stress unit likewise; a record without the key
+            # predates the option, so it used the phase-1 unit.
+            _rec_sd = _recorded_parameter(results_dir, "dimensionless_stress")
+            if bool(_rec_sd) != bool(dimensionless_stress):
+                raise ValueError(
+                    "%s was made with dimensionless_stress=%r, but this run "
+                    "asks for %r; the mechanosensitive gate reads its stress "
+                    "in a different unit, so the two runs are different models "
+                    "and must not be reused, resumed or returned in each "
+                    "other's place." % (results_dir, bool(_rec_sd),
+                                        bool(dimensionless_stress)))
         _recorded_l = _recorded_parameter(results_dir, "l")
         if _recorded_l is not None and int(_recorded_l) != hill_exponent:
             raise ValueError(
@@ -1688,7 +1715,8 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                               l0_ratio=l0_ratio,
                               random_area_stage=random_area_stage,
                               uniform_delta_level=uniform_delta_level,
-                              preferred_area_per_cell=preferred_area_per_cell)
+                              preferred_area_per_cell=preferred_area_per_cell,
+                              dimensionless_stress=dimensionless_stress)
         # record what was used, so anything forked from THIS run inherits it
         _write_L0(name, inner.length_normalization_factor)
         run_log.info("length unit (mean initial perimeter) in use: %.6g",

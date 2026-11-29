@@ -6593,6 +6593,46 @@ class TestFitOutputsSeedsAndScores:
                                  {"base_run": name, "ablation_run": "abl"})
         assert (ok["base_seed"], ok["ablation_seed"]) == (11, 12)
 
+    def test_old_records_get_their_length_unit_when_loaded(
+            self, tmp_path, monkeypatch):
+        """A record written before length_unit existed gets its base run's
+        L0 (l0.txt), or the initial array's mean perimeter when the run is
+        not there; a failed record needs none; an explicit value is kept."""
+        import json
+        import grid_fit_mechanics_v3 as g
+        monkeypatch.setattr(g, "RESULTS_DIR", str(tmp_path))
+        monkeypatch.setattr(g, "TAG", "_t")
+        monkeypatch.setattr(g, "_LENGTH_UNITS", {})
+        import run_model
+        monkeypatch.setattr(run_model, "RESULTS_DIR", str(tmp_path))
+        (tmp_path / "runA").mkdir()
+        (tmp_path / "runA" / "l0.txt").write_text("3.4523120419255133\n")
+        measured = []
+        monkeypatch.setattr(g, "initial_array_length_unit",
+                            lambda initial: measured.append(initial) or 3.3)
+        recs = [{"point": "p", "initial": "arrA", "failed": False,
+                 "base_run": "runA", "stress": 0.1},
+                {"point": "p", "initial": "arrB", "failed": False,
+                 "base_run": "gone", "stress": 0.1},
+                {"point": "p", "initial": "arrB", "failed": False,
+                 "base_run": "gone2", "stress": 0.1},
+                {"point": "p", "initial": "arrC", "failed": True},
+                {"point": "p", "initial": "arrD", "failed": False,
+                 "base_run": "x", "stress": 0.1, "length_unit": 9.0}]
+        with open(tmp_path / (g.RECORDS % ("E17.5", "_t")), "w") as fh:
+            for r in recs:
+                fh.write(json.dumps(r) + "\n")
+        # left as written unless a scoring path asks
+        assert "length_unit" not in g.load_records("E17.5")[0]
+        got = g.load_records("E17.5", with_length_units=True)
+        assert got[0]["length_unit"] == 3.4523120419255133
+        assert got[1]["length_unit"] == got[2]["length_unit"] == 3.3
+        assert measured == ["arrB"]                    # cached per array
+        assert "length_unit" not in got[3]
+        assert got[4]["length_unit"] == 9.0
+        summary = g.summaries("E17.5")["p"]["stress"]
+        assert summary[2] == 4
+
     def test_the_ablation_rule_does_not_rename_the_base_runs(self):
         """The ablation rule is a field of the task, not of the BASE run's
         name, so switching it reuses every finished base run (the smoke
@@ -6628,7 +6668,9 @@ class TestFitOutputsSeedsAndScores:
                  "ablation_ratio": _hc_over_mean_sc(hc_a, sc_a),
                  "lambda_squared": shrinkage_lambda_squared(fd),
                  "stress": isotropic_stress(fd), "energy_sums": energy_sums(fd)}
+        terms["length_unit"] = 3.4
         rec = g.record_from_terms("E17.5", "k", {}, "arr", 0.4, terms)
+        assert rec["length_unit"] == 3.4 and rec["stress"] == terms["stress"]
         raw = json.loads(json.dumps(rec))["raw"]        # survives JSON
         assert (raw["n_hc_roundness"], raw["n_sc_roundness"]) == (12, 40)
         assert (raw["n_hc_area_change"], raw["n_sc_area_change"]) == (2, 20)
@@ -6744,7 +6786,7 @@ class TestFitOutputsSeedsAndScores:
                         "point": g.point_key(*p), "initial": i, "failed": False,
                         "roundness_ratio": rr, "ablation_ratio": t["ablation_ratio"][0],
                         "lambda_squared": t["shrinkage"][0] ** 2,
-                        "stress": t["stress"][0]}))
+                        "stress": t["stress"][0], "length_unit": 1.0}))
             (tmp_path / (g.RECORDS % (s, ""))).write_text("\n".join(lines) + "\n")
         return g, coarse, best
 
@@ -7425,8 +7467,39 @@ class TestMechanicsScoring:
     def _summary(self, rr, ab, lam_sq, stress):
         from mechanics_scoring import stage_summary
         return stage_summary([{"roundness_ratio": a, "ablation_ratio": b,
-                               "lambda_squared": c, "stress": d}
+                               "lambda_squared": c, "stress": d,
+                               "length_unit": 1.0}
                               for a, b, c, d in zip(rr, ab, lam_sq, stress)])
+
+    def test_the_stress_is_scored_dimensionless(self):
+        """sigma~ = sigma / (alpha_SC L0^2) per simulation, with its own L0;
+        a raw stress without its length unit is refused, not scored."""
+        from mechanics_scoring import stage_summary, dimensionless_stress
+        recs = [{"stress": 0.12, "length_unit": 3.45},
+                {"stress": 0.10, "length_unit": 3.33}]
+        m, s, n = stage_summary(recs)["stress"]
+        tilde = [0.12 / 3.45 ** 2, 0.10 / 3.33 ** 2]
+        assert n == 2 and m == pytest.approx(np.mean(tilde), rel=1e-14)
+        assert s == pytest.approx(np.std(tilde, ddof=1) / np.sqrt(2), rel=1e-12)
+        assert dimensionless_stress(0.2, 2.0, alpha_sc=2.0) == pytest.approx(0.025)
+        assert dimensionless_stress(None, None) is None
+        # a failed simulation has no stress and needs no unit
+        assert stage_summary([{"stress": None}])["stress"][2] == 0
+        with pytest.raises(ValueError, match="length_unit"):
+            stage_summary([{"stress": 0.12}])
+        with pytest.raises(ValueError, match="length unit"):
+            stage_summary([{"stress": 0.12, "length_unit": None}])
+
+    def test_the_unit_changes_the_stage_ratio_by_the_length_scales(self):
+        """Two stages with the same stress in their OWN units score as equal,
+        whatever their lattice-unit values: the ratio is the L0^2 ratio."""
+        from mechanics_scoring import stage_summary
+        LE, LP, t = 3.449, 3.331, 0.01
+        sE = stage_summary([{"stress": t * LE ** 2 * f, "length_unit": LE}
+                            for f in (0.99, 1.0, 1.01)])["stress"][0]
+        sP = stage_summary([{"stress": t * LP ** 2 * f, "length_unit": LP}
+                            for f in (0.99, 1.0, 1.01)])["stress"][0]
+        assert sE / sP == pytest.approx(1.0, rel=1e-12)
 
     def test_one_nonpositive_lambda_squared_rejects_the_stage(self):
         from mechanics_scoring import stage_chi2, WORST_CHI2
@@ -8357,6 +8430,60 @@ class TestTimeScaleSeparation:
             self._solve(solver, li_step)
 
 
+class TestDimensionlessStressGate:
+    """run(dimensionless_stress=True): the mechanosensitive gate reads the
+    face stress over alpha_SC L0^4 (lengths in units of the mean initial
+    perimeter); the default keeps phase 1's face stress / L0 exactly."""
+
+    def _li(self, **kw):
+        from lateral_inhibition_model import LateralInhibitionModel
+        return LateralInhibitionModel(None, length_normalization_factor=3.4, **kw)
+
+    def test_the_scale(self):
+        assert self._li().stress_scale() == 3.4          # phase 1, exactly L0
+        li = self._li(dimensionless_stress=True, alpha_sc=2.0)
+        assert li.stress_scale() == pytest.approx(2.0 * 3.4 ** 4, rel=1e-15)
+        # read on use, so a resume that restores L0 restores the scale
+        li.length_normalization_factor = 3.3
+        assert li.stress_scale() == pytest.approx(2.0 * 3.3 ** 4, rel=1e-15)
+
+    def test_phase1_gate_is_bit_identical(self):
+        """The default divides by the very same float the old code did."""
+        stress = np.random.default_rng(0).normal(0.0, 0.5, 200)
+        li = self._li()
+        np.testing.assert_array_equal(stress / li.stress_scale(),
+                                      stress / li.length_normalization_factor)
+
+    def test_the_gate_is_invariant_to_the_lattice_scale(self):
+        """Scaling every length by s multiplies sum T l by s^4 when alpha is
+        kept (Gamma ~ s^2 for the same dimensionless contractility) and L0 by
+        s: the dimensionless value is unchanged, phase 1's is not."""
+        from lateral_inhibition_model import LateralInhibitionModel as LI
+        s, L0 = 1.07, 3.33
+        # T = Gamma_n P_n + Gamma_m P_m, so sum T l ~ Gamma P l
+        gamma, P, l = 0.0189, 3.3, 0.55
+        raw1 = gamma * P * l
+        raw2 = (gamma * s ** 2) * (P * s) * (l * s)
+
+        def gate(raw, unit, dimensionless):
+            return raw / LI(None, length_normalization_factor=unit,
+                            dimensionless_stress=dimensionless).stress_scale()
+        assert gate(raw1, L0, True) == pytest.approx(gate(raw2, L0 * s, True),
+                                                     rel=1e-12)
+        assert gate(raw1, L0, False) != pytest.approx(gate(raw2, L0 * s, False),
+                                                      rel=1e-3)
+
+    def test_folder_names(self):
+        from run_model import _short_run_folder_name
+        base = _short_run_folder_name("arr", 0.01, 5.0, 6.0, 0.1)
+        sd = _short_run_folder_name("arr", 0.01, 5.0, 6.0, 0.1,
+                                    dimensionless_stress=True)
+        assert "_sdim" in sd and "_sdim" not in base
+        assert sd.rsplit("_", 1)[1] != base.rsplit("_", 1)[1]   # hash differs
+        assert base == _short_run_folder_name("arr", 0.01, 5.0, 6.0, 0.1,
+                                              dimensionless_stress=False)
+
+
 class TestTimeScaleSeparationInRun:
     """run(li_interval=...): its own folder, and a folder made in the other
     mode (or at another interval) is never reused, resumed or returned."""
@@ -8609,6 +8736,11 @@ class TestPtFitV3Driver:
         assert seen["atoh_sensitivity"] == self.LI["pD"]
         assert seen["initial_sheet_name"] == "initial_array_3_for_P0"
         assert "seed" not in seen                     # drawn and recorded by run()
+        # the gate reads the SI's dimensionless stress, and the unit is part
+        # of what names the run
+        assert seen["dimensionless_stress"] is True
+        assert '"stress_unit": "alpha_SC*L0^4"' in pf._canonical(
+            "P0", "x", self.MECH, self.LI, 0.08, 2)
 
     def test_a_failed_run_is_a_record_not_a_crash(self, monkeypatch):
         import pt_fit_v3 as pf
