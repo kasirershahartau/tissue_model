@@ -119,6 +119,10 @@ def runs_row(r):
                 "shrinkage_pct": (100.0 * (1.0 - float(np.sqrt(lam2)))
                                   if lam2 and lam2 > 0 else None),
                 "stress": r.get("stress"),
+                "length_unit_L0": r.get("length_unit"),
+                "stress_per_L0_squared": (r["stress"] / r["length_unit"] ** 2
+                                          if r.get("stress") is not None and r.get("length_unit")
+                                          else None),
                 "ablated_removed": r.get("ablated_removed"),
                 "ablation_choice": r.get("ablation_choice"),
                 "ablated_cells": ";".join(str(i) for i in (r.get("ablated_ids") or [])),
