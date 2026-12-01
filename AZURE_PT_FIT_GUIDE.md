@@ -96,8 +96,7 @@ files; never edit the code on the VM while a pass runs.
    then identifies the code behind the result, and replays are exact only at
    that commit.
 6. **Spot (low-priority) vCPU quota ≥ 48** in your region (Portal → Quotas →
-   "Total Regional Low-priority vCPUs"; it was 350 for the Γ̃ fit). Only the
-   on-demand fallback needs the "Standard FSv2 Family vCPUs" quota.
+   "Total Regional Low-priority vCPUs"; it was 350 for the Γ̃ fit).
 7. Azure CLI installed and `az login` done.
 
 ## 2. Provision
@@ -117,25 +116,19 @@ The IP is the static `MechFitSpotPublicIP`; it does not change between starts
 or evictions. **Deallocate it after every step** (`az vm deallocate -g %RG% -n
 %VM%`), and before asking anything that leaves it idle.
 
-- **`/data` is the 512 GiB data disk** that moved from `MechFitVM`. It still
-  holds the mechanical fits' run folders (`/data/mechanical_parameters_fit`,
-  the ssnear runs, …). The Γ̃ runs are downloaded and verified locally, but
-  **delete nothing there until the user confirms the backup**; then list what
-  to delete and confirm before deleting. Check `df -h /data` against the pass's
-  size (§0) before every pass.
+- **It is the only VM.** The on-demand `MechFitVM` was deleted on 2026-12-01
+  (3 evictions in the Γ̃ fit's 46 h did not justify a fallback); there is no
+  on-demand fallback.
+- **`/data` is the 512 GiB data disk**, cleaned on 2026-12-01 (~0.4 GB used):
+  it keeps the 20 `initial_array_*_for_*` folders and the mechanical fits'
+  summary files; every run folder was downloaded and verified first, then
+  removed. Ask before deleting anything else there. Check `df -h /data`
+  against the pass's size (§0) before every pass.
 - **The mechanical fit's unit `mechfit.service`** is still installed and
   enabled; it is gated off by `/data/FIT_GN_DONE`. §3.5 disables it.
 - **`~/tissue_model` holds the Γ̃ fit's code**; §3.3 moves it aside.
 
-**Fallback, only if spot capacity is refused for hours:** the on-demand
-`MechFitVM` (same size, OS disk intact, IP changes on every start). Move the
-data disk to it first: deallocate both, `az vm disk detach -g %RG% --vm-name
-MechFitSpot -n <disk>`, `az vm disk attach -g %RG% --vm-name MechFitVM -n
-<disk>` (the disk's name: `az disk list -g %RG% -o table`, the 512 GiB one).
-Then set `VM=MechFitVM`, the new IP, and in `pt_fit_spot.sh`/`watch_pt_spot.sh`
-the VM name and `SPOT_IP`; the rest of the guide is the same.
-
-Only if both VMs are gone, create a spot VM:
+Only if the VM is gone, create a new spot VM:
 
 ```bat
 set LOC=israelcentral
@@ -269,6 +262,13 @@ then `az login --identity` and `az vm show -g Simulations -n MechFitSpot
 --query provisioningState -o tsv` prints `Succeeded`).
 
 ## 4. Upload the inputs (LOCAL, ~1.1 GB)
+
+**On `MechFitSpot` both are already there**: the 20 initial arrays the
+mechanical fit ran from are on `/data` (find them with `ls -d
+/data/*/initial_array_*_for_*`), and the experimental data is in
+`~/experimental`. Copy the arrays into place instead of uploading:
+`mkdir -p /data/results && cp -r /data/*/initial_array_*_for_* /data/results/`.
+On a new VM upload them:
 
 ```bat
 for /d %d in (D:\Kasirer\model_results\initial_array_*_for_E17) do scp -r "%d" azureuser@%IP%:/data/results/
@@ -576,9 +576,9 @@ az vm deallocate -g %RG% -n %VM%
 [VM, before that] `rm /data/PT_FIT_ENABLED` and `sudo systemctl disable
 ptfit`, so a later boot runs nothing.
 
-**Do not `az group delete`**: the group also holds `MechFitVM`, both OS
-disks, the shared 512 GiB data disk with the mechanical fits' runs, and the
-static IPs. Delete resources one by one, and only after the user has confirmed
+**Do not `az group delete`**: the group also holds the OS disk, the 512 GiB
+data disk with the initial arrays and the mechanical fits' summaries, the
+static IP and the shared NSG. Delete resources one by one, and only after the user has confirmed
 the backups of everything on `/data` and asked for it.
 
 ## 11. Troubleshooting
@@ -600,7 +600,7 @@ the backups of everything on `/data` and asked for it.
 | `not enough values to unpack` mid-run | The tree was edited while a pass ran. Restore it and rerun the same command. |
 | Disk filling | `df -h /data`; compare with the local pT = 0 pass's per-run size before the next pass. |
 | Watcher log: `EVICTED #n`, then `RESTART_OK` | Normal on spot; the unit continues the pass at boot. Check `grep PASS_ /data/pt_fit.log` shows a new `PASS_(RE)START`. |
-| `RESTART_FAILED (spot capacity?)` for hours | Spot capacity is gone in the region; move the data disk to `MechFitVM` (§2 fallback). |
+| `RESTART_FAILED (spot capacity?)` for hours | Spot capacity is gone in the region (never seen in the Γ̃ fit). There is no on-demand VM: wait, the watcher keeps retrying; nothing is lost, the pass continues once the VM starts. |
 | `AZ_QUERY_FAILED` in the watcher log | This PC cannot reach management.azure.com (it happened for ~4 h during the Γ̃ fit); the VM may be fine (`SSH_CHECK` lines say so), but an eviction will not be restarted until az works again. |
 | `svc=failed` / `journalctl -u ptfit` shows 3 quick restarts | The pass fails deterministically (conf error, `CODE_COMMIT differs …`, a bug); systemd gives up after 3 starts an hour. Read `/data/pt_fit.log`, fix, `sudo systemctl reset-failed ptfit && sudo systemctl start ptfit`. |
 | A run that was in flight at an eviction fails on resume with an HDF5 error | The kill left its `cycles.h5` or archive unreadable. Delete that run's folder and restart the unit: its seed is fixed, so it re-runs from scratch onto the same trajectory (no replacement repeat needed). |
