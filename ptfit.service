@@ -1,0 +1,19 @@
+[Unit]
+Description=Restartable pT-fit pass (spot VM: continues after an eviction)
+After=local-fs.target network-online.target
+RequiresMountsFor=/data
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+ConditionPathExists=/data/PT_FIT_ENABLED
+ConditionPathExists=/data/pt_pass.conf
+
+[Service]
+Type=simple
+User=azureuser
+ExecStart=/bin/bash /home/azureuser/tissue_model/pt_fit_spot.sh
+Restart=on-failure
+RestartSec=120
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

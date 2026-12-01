@@ -357,6 +357,45 @@ def calc_percentage_of_differentiating_by_initial_neighbors(
             percentages[n] = 100.0 * np.count_nonzero(in_bin & differentiated) / denominator
     return percentages
 
+
+def calc_endpoint_transitions(history, initial_time, type_by='atoh_level',
+                              threshold=None, HC_above_threshold=True,
+                              window=None):
+    """Cell-fate changes between the two ENDS of the counting period:
+    ``initial_time`` and the run's last frame, or -- with ``window`` -- the
+    frame at ``initial_time + window`` (:func:`window_time_points`).
+
+    Only the two end frames are read, so a cell that switches and switches
+    back inside the period (SC -> HC -> SC, or HC -> SC -> HC) changed nothing
+    and is not counted. This is the rule the differentiation scores use:
+    score 3 compares the same two frames, and score 2's cells are exactly the
+    ``forward`` ones here.
+
+    Returns a dict:
+      ``n_sc_initial`` / ``n_hc_initial`` -- SCs and HCs at ``initial_time``;
+      ``forward`` -- SC at the start and HC at the end (differentiation);
+      ``reverse`` -- HC at the start and SC at the end (reverse
+      differentiation), counted separately and NOT part of any score;
+      ``reverse_percent`` -- ``reverse`` as a percentage of ``n_hc_initial``
+      (NaN with no initial HC).
+    A cell missing from the end frame (delaminated) is neither."""
+    last_time_point = window_time_points(history, initial_time, window)[-1]
+    initial_sheet = history.retrieve(initial_time)
+    initial_sheet.arrange_sheet_from_history()
+    final_sheet = history.retrieve(last_time_point)
+    final_sheet.arrange_sheet_from_history()
+    kw = dict(type_by=type_by, threshold=threshold,
+              HC_above_threshold=HC_above_threshold)
+    _, sc0 = get_non_boundary_cell_ids_from_type(initial_sheet, cell_type="SC", **kw)
+    _, hc0 = get_non_boundary_cell_ids_from_type(initial_sheet, cell_type="HC", **kw)
+    _, sc1 = get_non_boundary_cell_ids_from_type(final_sheet, cell_type="SC", **kw)
+    _, hc1 = get_non_boundary_cell_ids_from_type(final_sheet, cell_type="HC", **kw)
+    forward = int(np.count_nonzero(np.isin(sc0, hc1)))
+    reverse = int(np.count_nonzero(np.isin(hc0, sc1)))
+    return {"n_sc_initial": int(len(sc0)), "n_hc_initial": int(len(hc0)),
+            "forward": forward, "reverse": reverse,
+            "reverse_percent": (100.0 * reverse / len(hc0)) if len(hc0) else float("nan")}
+
 def calc_area_change_after_ablation(history, load_name, ablated_cells=[], end_time=-1, type_by='atoh_level', threshold=None,
                                     HC_above_threshold=True):
     if end_time is None or end_time == -1:

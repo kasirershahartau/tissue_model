@@ -42,6 +42,10 @@ results/
 # Local run scaffolding
 *.bat
 *.sh
+# ...except the pT fit's spot-VM procedure (AZURE_PT_FIT_GUIDE.md), which is
+# part of how its results were made
+!pt_fit_spot.sh
+!watch_pt_spot.sh
 environment.yml
 *.bak
 

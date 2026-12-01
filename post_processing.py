@@ -27,6 +27,7 @@ from cell_measures import (find_non_boundary_cells, find_maximal_level_final_fra
                            calc_roundness_for_time_point, calc_contacts_for_time_point,
                            calc_HC_neighbors_at_differentiation,
                            calc_percentage_of_differentiating_by_initial_neighbors,
+                           calc_endpoint_transitions,
                            calc_area_change_after_ablation, _li_length_for_model)
 
 # Where the sibling ``tissue_analyzing_tool`` package (providing
@@ -1919,6 +1920,14 @@ def compare_full_model_differentiation_to_experiments(
     pass ``cycle_record.load_cycle_history`` to score from a run's compact
     per-cycle record instead of its archive.
 
+    WHAT COUNTS AS DIFFERENTIATION. A cell differentiated only if it is an SC
+    at t0 and an HC at the end of the counting period (t0 + window, or the
+    last frame); one that switches and switches back in between did not.
+    Each run's end-to-end counts (:func:`calc_endpoint_transitions`) are
+    returned under ``"per_run"``: ``forward`` (SC -> HC, the cells scores 2
+    and 3 count) and ``reverse`` (HC -> SC), the latter reported separately
+    and in no score.
+
     The three scores:
 
       1. Neighbor-pair composition at the best-matching initial frame:
@@ -1996,7 +2005,7 @@ def compare_full_model_differentiation_to_experiments(
     tgt_hchc = float(np.nanmean(e1_hchc)); tgt_hcsc = float(np.nanmean(e1_hcsc))
     s1_hchc, s1_hcsc, s2_p0, s2_p1, s3 = [], [], [], [], []
     o1, o2, o3 = [], [], []
-    t0_by_run, t0_check = {}, {}
+    t0_by_run, t0_check, per_run = {}, {}, {}
     loader = load_history_file if history_loader is None else history_loader
     sem = None
     if t0_sem_weighted:
@@ -2034,6 +2043,9 @@ def compare_full_model_differentiation_to_experiments(
             history, t0, max_number_of_neighbors=max_number_of_neighbors,
             type_by=type_by, threshold=threshold, window=window))
         o3.append(g)
+        per_run[name] = dict(calc_endpoint_transitions(
+            history, t0, type_by=type_by, threshold=threshold, window=window),
+            t0=t0, group=g)
     s1_hchc = _by_group(s1_hchc, o1); s1_hcsc = _by_group(s1_hcsc, o1)
     s2_p0 = _by_group(s2_p0, o2); s2_p1 = _by_group(s2_p1, o2)
     s3 = _by_group(s3, o3)                           # (n_groups, 3)
@@ -2069,6 +2081,12 @@ def compare_full_model_differentiation_to_experiments(
     print("  SCORE 1 = %.3f    SCORE 2 = %.3f    SCORE 3 = %.3f    TOTAL = %.3f"
           % (sc1, sc2, sc3, total))
     print("=" * 80)
+    fwd = sum(r["forward"] for r in per_run.values())
+    rev = sum(r["reverse"] for r in per_run.values())
+    hc0 = sum(r["n_hc_initial"] for r in per_run.values())
+    print("  end-to-end fate changes over %d run(s): %d SC->HC (differentiation), "
+          "%d HC->SC (reverse; %.2f%% of the %d HCs at t0, not scored)"
+          % (len(per_run), fwd, rev, 100.0 * rev / hc0 if hc0 else float("nan"), hc0))
     if window is not None:
         off = sorted(n for n, c in t0_check.items() if not c["consistent"])
         print("  t0 self-consistency: %d of %d run(s) have their best match "
@@ -2080,7 +2098,7 @@ def compare_full_model_differentiation_to_experiments(
                      for n in off)))
     return {"score1": sc1, "score2": sc2, "score3": sc3, "total": total,
             "t0": t0_by_run, "window": window, "t0_check": t0_check,
-            "t0_sem_weighted": bool(t0_sem_weighted)}
+            "t0_sem_weighted": bool(t0_sem_weighted), "per_run": per_run}
 
 
 def find_best_timepoint_for_random_arrays(model_names=None, indices=None,

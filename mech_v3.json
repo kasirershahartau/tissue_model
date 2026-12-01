@@ -1,0 +1,12 @@
+{
+ "E17.5": {
+  "alphaHC": 17.5,
+  "gammaTilde": 0.00339624,
+  "R_gamma": 10.0
+ },
+ "P0": {
+  "alphaHC": 6.25,
+  "gammaTilde": 0.00217483,
+  "R_gamma": 5.0
+ }
+}

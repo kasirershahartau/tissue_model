@@ -12,6 +12,7 @@ Run with::
     pytest -x test_periodic.py
 """
 import sys
+import json
 import os
 import numpy as np
 import pandas as pd
@@ -8779,6 +8780,31 @@ class TestDifferentiationWindow:
         assert t_free == 50.0
         assert t_win <= 20.0
 
+    def test_only_the_two_ends_decide_a_fate_change(self):
+        """Differentiation is SC at t0 and HC at t0 + window; switching and
+        switching back is nothing; HC -> SC is reverse differentiation,
+        counted on its own."""
+        from cell_measures import (calc_endpoint_transitions,
+                                   calc_HC_neighbors_at_differentiation)
+
+        def delta(t):
+            return {0: 1.0 if t >= 30 else 0.0,               # SC -> HC
+                    1: 1.0 if 10 <= t <= 30 else 0.0,         # SC -> HC -> SC
+                    2: 0.0 if 10 <= t <= 20 else 1.0,         # HC -> SC -> HC
+                    3: 1.0 if t < 20 else 0.0}                # HC -> SC
+        h = self._history(delta)
+        kw = dict(type_by="delta_level", threshold=self.THR, window=40.0)
+        r = calc_endpoint_transitions(h, 0.0, **kw)
+        assert r["forward"] == 1 and r["reverse"] == 1
+        assert r["n_hc_initial"] == 2 and r["n_sc_initial"] == 14
+        assert r["reverse_percent"] == pytest.approx(50.0)
+        # score 2's cells are exactly the forward ones
+        assert len(calc_HC_neighbors_at_differentiation(h, 0.0, **kw)) == r["forward"]
+        # from t0 = 20 (end 60) the same histories read differently: faces 0
+        # and 2 are SC at 20 and HC at 60, face 1 HC at 20 and SC at 60
+        r = calc_endpoint_transitions(h, 20.0, **kw)
+        assert r["forward"] == 2 and r["reverse"] == 1
+
     def test_the_window_is_40(self):
         import post_processing as pp
         assert pp.DIFFERENTIATION_WINDOW == 40.0
@@ -8823,9 +8849,10 @@ class TestPtFitV3Driver:
         assert res["ok"]
         assert seen["args"] == (0.0105, 6.746, 3.5, 0.08)   # gamma before alpha
         assert seen["li_interval"] == pf.LI_INTERVAL
-        # full frames sparse; every cycle goes to the compact record
+        # full frames sparse at pT > 0; every cycle goes to the compact record
         assert seen["save_interval"] == pf.SAVE_INTERVAL == 5.0
         assert res["mech"] == self.MECH and res["li"] == self.LI   # replayable
+        assert res["gammaSC_used"] == 0.0105
         assert seen["steady_state_statistic"] == "median"
         assert seen["quasi_static_threshold"] == 1e-3
         assert seen["preferred_area_per_cell"] is True
@@ -8833,7 +8860,8 @@ class TestPtFitV3Driver:
         assert seen["stress_dependent"] is True
         assert seen["atoh_sensitivity"] == self.LI["pD"]
         assert seen["initial_sheet_name"] == "initial_array_3_for_P0"
-        assert "seed" not in seen                     # drawn and recorded by run()
+        # the seed is derived from (stage, array, repeat): common random numbers
+        assert seen["seed"] == pf.run_seed("P0", 3, 2)
         # the gate reads the SI's dimensionless stress, and the unit is part
         # of what names the run
         assert seen["dimensionless_stress"] is True
@@ -8852,12 +8880,276 @@ class TestPtFitV3Driver:
         res = pf.run_one(task)
         assert res["ok"] is False and "dt fell below" in res["error"]
 
-    def test_the_placeholders_are_never_the_fit(self):
+    def test_the_mechanics_are_required_and_the_pilot_never_scored(self, tmp_path):
         import pt_fit_v3 as pf
         with pytest.raises(SystemExit):
             pf.main(["--pt", "0.08", "--dry-run"])
+        f = tmp_path / "m.json"
+        f.write_text(json.dumps({"E17.5": self.MECH, "P0": self.MECH}))
         with pytest.raises(SystemExit):
-            pf.main(["--pilot", "--score-only"])
+            pf.main(["--pilot", "--score-only", "--mechanics", str(f)])
+
+    # ---- the fit's inputs ---------------------------------------------------
+
+    def test_one_li_triple_for_both_stages(self):
+        """E17.5 and P0 differ only in their initial arrays and mechanics."""
+        import pt_fit_v3 as pf
+        assert pf.FIT_LI == {"pS": 0.35, "pR": 0.55, "pD": 0.47165}
+        mech = {"E17.5": dict(self.MECH), "P0": dict(self.MECH, alphaHC=4.5)}
+        tasks = pf.build_tasks(["E17.5", "P0"], [0.0, 0.05], mech, pf.FIT_LI,
+                               [0, 1], [1, 2], 60.0)
+        assert all(t["li"] == pf.FIT_LI for t in tasks)
+        by = {(t["stage"], t["pt"], t["index"], t["repeat"]): t for t in tasks}
+        for (stage, pt, i, r), t in by.items():
+            if stage != "E17.5":
+                continue
+            u = by[("P0", pt, i, r)]
+            differ = {k for k in t if t[k] != u[k]}
+            assert differ <= {"stage", "initial", "mech", "name", "seed"}, differ
+
+    def test_only_the_fitted_mechanics_enter_a_run(self):
+        import pt_fit_v3 as pf
+        m = dict(self.MECH, J=9.5, chi2_stress=0.2)
+        assert pf.mechanics_for_run(m) == self.MECH
+        assert pf.run_name("P0", "a", m, self.LI, 0.1, 1) == \
+            pf.run_name("P0", "a", self.MECH, self.LI, 0.1, 1)
+        # the dimensionless Gamma~ wins over a raw (e.g. mean) gammaSC beside it
+        t = pf.mechanics_for_run(dict(self.MECH, gammaTilde=0.0021))
+        assert t == {"alphaHC": 3.5, "R_gamma": 6.746, "gammaTilde": 0.0021}
+        with pytest.raises(ValueError, match="lack"):
+            pf.mechanics_for_run({"alphaHC": 3.5, "gammaSC": 0.01})
+
+    def test_load_mechanics_records_the_file_hash(self, tmp_path):
+        import hashlib
+        import pt_fit_v3 as pf
+        f = tmp_path / "best.json"
+        f.write_text(json.dumps({"E17.5": dict(self.MECH, J=1.0), "P0": self.MECH}))
+        mech, sha = pf.load_mechanics(str(f))
+        assert mech == {"E17.5": self.MECH, "P0": self.MECH}
+        assert sha == hashlib.sha256(f.read_bytes()).hexdigest()
+        with pytest.raises(ValueError, match="P0"):
+            g = tmp_path / "one.json"
+            g.write_text(json.dumps({"E17.5": self.MECH}))
+            pf.load_mechanics(str(g))
+
+    def test_seeds_are_common_random_numbers(self):
+        import pt_fit_v3 as pf
+        tasks = pf.build_tasks(["E17.5"], [0.0, 0.03, 0.06], {"E17.5": self.MECH},
+                               self.LI, [2], [1], 60.0)
+        assert len({t["name"] for t in tasks}) == 3
+        assert len({t["seed"] for t in tasks}) == 1          # same across pT
+        seeds = {pf.run_seed(s, i, r) for s in pf.STAGES for i in range(10)
+                 for r in range(1, 7)}
+        assert len(seeds) == 2 * 10 * 6                      # independent otherwise
+        assert pf.run_seed("P0", 3, 2) == pf.run_seed("P0", 3, 2)
+
+    def test_pt_zero_saves_a_full_frame_every_time_unit(self):
+        import pt_fit_v3 as pf
+        t0, t1 = pf.build_tasks(["P0"], [0.0, 0.04], {"P0": self.MECH}, self.LI,
+                                [0], [1], 60.0)
+        assert t0["save_interval"] == pf.DENSE_SAVE_INTERVAL == 1.0
+        assert t1["save_interval"] == pf.SAVE_INTERVAL
+        # the cadence is not part of the run: same name at any cadence
+        o = pf.build_tasks(["P0"], [0.0], {"P0": self.MECH}, self.LI, [0], [1],
+                           60.0, save_interval=0.5)[0]
+        assert o["save_interval"] == 0.5 and o["name"] == t0["name"]
+        # a whole number of 0.1 cycles
+        assert abs(round(pf.DENSE_SAVE_INTERVAL / pf.LI_INTERVAL)
+                   * pf.LI_INTERVAL - pf.DENSE_SAVE_INTERVAL) < 1e-12
+
+    def test_a_folder_with_another_seed_is_refused(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        monkeypatch.setattr(pf, "RESULTS_DIR", str(tmp_path))
+        called = []
+        monkeypatch.setattr(pf, "run", lambda *a, **k: called.append(1))
+        monkeypatch.setattr(pf, "run_summary", lambda name: {})
+        task = pf.build_tasks(["P0"], [0.0], {"P0": self.MECH}, self.LI, [0], [1], 60.0)[0]
+        d = tmp_path / task["name"]
+        d.mkdir()
+        (d / "parameters.txt").write_text("seed: 12345\n")
+        res = pf.run_one(task)
+        assert res["ok"] is False and "seed" in res["error"] and not called
+        (d / "parameters.txt").write_text("seed: %d\n" % task["seed"])
+        assert pf.run_one(task)["ok"] and called
+
+    # ---- repeats, replacements and the common scoring end -------------------
+
+    def _finished(self, monkeypatch, pf, tmp_path, finished, tried=()):
+        monkeypatch.setattr(pf, "RESULTS_DIR", str(tmp_path))
+        for n in set(finished) | set(tried):
+            (tmp_path / n).mkdir(exist_ok=True)
+        monkeypatch.setattr(pf, "last_cycle_time",
+                            lambda name: 60.0 if name in finished else
+                            (12.3 if name in tried else None))
+
+    def test_a_failed_repeat_is_replaced_by_the_next_number(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        name = lambda r: pf.run_name("E17.5", pf.initial_morphology_name(0, "E17.5"),
+                                     self.MECH, self.LI, 0.0, r)
+        tasks = pf.build_tasks(["E17.5"], [0.0], {"E17.5": self.MECH}, self.LI,
+                               [0], [1, 2, 3], 60.0)
+        # repeat 2 crashed at t=12.3
+        self._finished(monkeypatch, pf, tmp_path, {name(1), name(3)}, {name(2)})
+        extra = pf.replacement_tasks(tasks, [1, 2, 3])
+        assert [t["repeat"] for t in extra] == [4]
+        assert extra[0]["seed"] == pf.run_seed("E17.5", 0, 4)
+        assert extra[0]["name"] == name(4)
+        # the replacement crashed too: the next number, not a retry
+        self._finished(monkeypatch, pf, tmp_path, {name(1), name(3)}, {name(2), name(4)})
+        assert [t["repeat"] for t in pf.replacement_tasks(tasks, [1, 2, 3])] == [5]
+        # scored on the first three finished, in order
+        self._finished(monkeypatch, pf, tmp_path, {name(1), name(3), name(5)},
+                       {name(2), name(4)})
+        assert pf.scored_repeats("E17.5", pf.initial_morphology_name(0, "E17.5"),
+                                 self.MECH, self.LI, 0.0, [1, 2, 3], 60.0) == \
+            [name(1), name(3), name(5)]
+        assert pf.replacement_tasks(tasks, [1, 2, 3]) == []
+        # numbers used up: no more replacements, the point stays incomplete
+        self._finished(monkeypatch, pf, tmp_path, {name(1)},
+                       {name(r) for r in range(2, 7)})
+        assert pf.replacement_tasks(tasks, [1, 2, 3]) == []
+
+    def test_a_short_run_is_not_finished(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        # cycle times carry float noise: 600 * 0.1 is not exactly 60
+        monkeypatch.setattr(pf, "last_cycle_time", lambda name: 60.0 - 1e-12)
+        assert pf.run_finished("x", 60.0)
+        monkeypatch.setattr(pf, "last_cycle_time", lambda name: 59.9)  # a cycle short
+        assert not pf.run_finished("x", 60.0)
+        monkeypatch.setattr(pf, "last_cycle_time", lambda name: None)  # no record
+        assert not pf.run_finished("x", 60.0)
+
+    def test_the_scoring_reads_no_frame_after_t_end(self):
+        import pt_fit_v3 as pf
+        h = TestDifferentiationWindow._late_and_early()      # frames 0..60
+        u = pf._UpTo(h, 40.0)
+        assert list(u.time_stamps) == [0.0, 10.0, 20.0, 30.0, 40.0]
+        assert u.retrieve(40.0).face_df.loc[0, "delta_level"] == 1.0
+
+    def _score_with(self, monkeypatch, tmp_path, forward):
+        """score() on fake per-run counts: ``forward[stage][array]`` lists the
+        forward counts of the array's repeats."""
+        import pt_fit_v3 as pf
+        monkeypatch.setattr(pf, "RESULTS_DIR", str(tmp_path))
+        monkeypatch.setattr(pf, "scored_repeats",
+                            lambda stage, initial, mech, li, pt, repeats, t_end:
+                            ["%s|%s|%d" % (stage, initial, r) for r in repeats])
+
+        def fake_compare(stage, model_groups=None, **kw):
+            per_run = {}
+            for g, grp in enumerate(model_groups):
+                for k, n in enumerate(grp):
+                    per_run[n] = {"forward": forward[stage][g][k], "reverse": 1,
+                                  "n_hc_initial": 10, "n_sc_initial": 90}
+            return {"score1": 1.0, "score2": 2.0, "score3": 3.0, "per_run": per_run}
+        monkeypatch.setattr(pf, "compare_full_model_differentiation_to_experiments",
+                            fake_compare)
+        return pf.score(list(forward), [0.05], {s: self.MECH for s in forward},
+                        self.LI, [0, 1], [1, 2, 3], 60.0)["%.5f" % 0.05]
+
+    def test_the_penalty_is_added_once_per_stage(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        # E17.5: array 1 never differentiates in any repeat; P0: array 1 does
+        # in one repeat only, which is differentiation
+        res = self._score_with(monkeypatch, tmp_path, {
+            "E17.5": [[3, 2, 4], [0, 0, 0]], "P0": [[1, 1, 1], [0, 2, 0]]})
+        assert res["E17.5"]["penalty"] == pf.NO_DIFFERENTIATION_PENALTY == 1e6
+        assert res["E17.5"]["arrays_without_differentiation"] == ["1"]
+        assert res["E17.5"]["J"] == 3.0 + 1e6                # score1 + score2 + once
+        assert res["P0"]["penalty"] == 0.0 and res["P0"]["J"] == 3.0
+        assert res["objective"] == 6.0 + 1e6
+        # two silent arrays still add it once
+        res = self._score_with(monkeypatch, tmp_path, {
+            "E17.5": [[0, 0, 0], [0, 0, 0]]})
+        assert res["E17.5"]["J"] == 3.0 + 1e6
+
+    def test_reverse_differentiation_is_reported_not_scored(self, tmp_path, monkeypatch):
+        res = self._score_with(monkeypatch, tmp_path, {"P0": [[1, 1, 1], [2, 2, 2]]})
+        p = res["P0"]
+        assert p["reverse_total"] == 6 and p["forward_total"] == 9
+        assert p["per_array"]["0"]["reverse"] == [1, 1, 1]
+        assert p["per_array"]["0"]["reverse_percent_of_t0_hcs"] == pytest.approx(10.0)
+        assert p["J"] == 3.0                                 # not in the objective
+
+    # ---- the pT grids --------------------------------------------------------
+
+    def test_the_coarse_grid_is_ten_equal_steps(self):
+        import pt_fit_v3 as pf
+        g = pf.pt_grid(0.002, 0.020, 10)
+        assert len(g) == 10 and g[0] == 0.002 and g[-1] == 0.02
+        assert np.allclose(np.diff(g), 0.002)
+        with pytest.raises(ValueError):
+            pf.pt_grid(0.02, 0.01, 10)
+
+    def test_the_fine_grid_is_ten_times_finer_around_the_best(self):
+        import pt_fit_v3 as pf
+        f = pf.fine_grid(0.010, 0.002)
+        assert len(f) == 11 and 0.010 in f                   # best + 10 new
+        assert np.allclose(np.diff(f), 0.0002)
+        assert f[0] == pytest.approx(0.009) and f[-1] == pytest.approx(0.011)
+        # at the low edge nothing <= 0
+        assert min(pf.fine_grid(0.0005, 0.002)) > 0
+
+    def test_reproduce_reruns_exactly_the_scored_runs(self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        src = tmp_path / "src"
+        src.mkdir()
+        scores = {"scores": {"0.05000": {
+            "E17.5": {"per_array": {"0": {"runs": ["a1", "a3", "a4"]}}},
+            "P0": {"per_array": {"2": {"runs": ["b1", "b2", "b3"]}}},
+            "objective": 1.0}}}
+        (src / (pf.SCORES % "")).write_text(json.dumps(scores))
+        seen = {}
+        monkeypatch.setattr(pf, "replay_task",
+                            lambda n, s, save_interval=None, dense=False, resume=False:
+                            {"name": n, "save_interval": save_interval,
+                             "resume": resume})
+        monkeypatch.setattr(pf, "simulate", lambda tasks, w, tag="":
+                            seen.setdefault("tasks", tasks) and
+                            [{"name": t["name"], "ok": True} for t in tasks])
+        monkeypatch.setattr(pf, "check_replay", lambda n, s: (True, {}))
+        assert pf.reproduce(0.05, str(src), 4)
+        assert [t["name"] for t in seen["tasks"]] == ["a1", "a3", "a4", "b1", "b2", "b3"]
+        assert all(t["save_interval"] == 1.0 for t in seen["tasks"])
+        # restartable after a spot eviction: its own partial runs are resumed
+        assert all(t["resume"] for t in seen["tasks"])
+
+    def test_a_replay_survives_a_cut_record_and_resumes_only_when_asked(
+            self, tmp_path, monkeypatch):
+        import pt_fit_v3 as pf
+        src, dst = tmp_path / "src", tmp_path / "dst"
+        src.mkdir()
+        dst.mkdir()
+        monkeypatch.setattr(pf, "RESULTS_DIR", str(dst))
+        (src / "r").mkdir()
+        (src / "r" / "parameters.txt").write_text("seed: 42\n")
+        rec = {"stage": "P0", "initial": "init", "index": 0, "pt": 0.0, "repeat": 1,
+               "name": "r", "t_end": 60.0, "mech": {"alphaHC": 6.25}, "li": {},
+               "save_interval": 1.0}
+        # an eviction cut the last line of the records in half
+        (src / (pf.RUNS % "")).write_text(json.dumps(rec) + "\n" + '{"name": "r", "me')
+        (dst / "init").mkdir()
+        task = pf.replay_task("r", str(src))
+        assert task["seed"] == 42 and task["save_interval"] == 1.0
+        (dst / "r").mkdir()        # a partial reproduction already there
+        with pytest.raises(SystemExit):
+            pf.replay_task("r", str(src))
+        assert pf.replay_task("r", str(src), resume=True)["name"] == "r"
+
+    def test_a_record_is_not_glued_onto_a_cut_line(self, tmp_path):
+        import pt_fit_v3 as pf
+        path = tmp_path / "runs.jsonl"
+        pf._append_record(str(path), {"name": "a"})          # a new file
+        with open(path, "a") as fh:
+            fh.write('{"name": "b", "me')                      # cut by an eviction
+        pf._append_record(str(path), {"name": "c"})
+        good = []
+        for line in path.read_text().splitlines():
+            try:
+                good.append(json.loads(line)["name"])
+            except ValueError:
+                pass
+        assert good == ["a", "c"]
 
     def test_the_cycle_log_is_read_back(self, tmp_path, monkeypatch):
         import pt_fit_v3 as pf
@@ -9034,3 +9326,70 @@ class TestResumeOnlyWhereTheTrajectoryContinues:
         assert run_model._latest_resumable_time(str(d)) == 10.0
         os.remove(side)
         assert run_model._latest_resumable_time(str(d)) is None
+
+
+class TestPtStressByClass:
+    """Step 3.4 of the pT plan: stress of SC0 / SC1 / SC2+ / HC cells over the
+    scoring window, and the coarse pT grid from SC0's p10 to SC1's median."""
+
+    @staticmethod
+    def _frame(t=0.0):
+        # cells 10 (HC), 11 (HC), 12 (SC next to both), 13 (SC next to 10),
+        # 14 (SC next to SCs only)
+        cells = pd.DataFrame({"time": t, "id": [10, 11, 12, 13, 14],
+                              "delta_level": [0.9, 0.8, 0.1, 0.2, 0.3],
+                              "face_stress": [16.0, 16.0, 8.0, 4.0, 1.0]})
+        pairs = [(10, 12), (11, 12), (10, 13), (13, 14), (12, 14), (10, 11)]
+        a = [p for p, q in pairs] + [q for p, q in pairs]
+        b = [q for p, q in pairs] + [p for p, q in pairs]
+        contacts = pd.DataFrame({"time": t, "id_a": a, "id_b": b,
+                                 "length": 1.0})
+        return cells, contacts
+
+    def test_cells_are_classed_by_their_hc_neighbours(self):
+        import pt_stress_by_class as ps
+        cells, contacts = self._frame()
+        assert list(ps.classify_frame(cells, contacts, 0.47165)) == \
+            ["HC", "HC", "SC2+", "SC1", "SC0"]
+        # a zero-length contact is not a neighbour
+        c = contacts.copy()
+        c.loc[(c.id_a == 12) & (c.id_b == 11), "length"] = 0.0
+        assert ps.classify_frame(cells, c, 0.47165)[2] == "SC1"
+
+    def test_the_stress_is_read_over_the_window_in_units_of_l0(self, tmp_path):
+        import pt_stress_by_class as ps
+        d = tmp_path / "run"
+        d.mkdir()
+        with pd.HDFStore(str(d / "cycles.h5"), "w") as store:
+            for t in (0.0, 0.5, 1.0, 50.0):            # t = 50 is past t0 + 40
+                cells, contacts = self._frame(t)
+                store.append("cells", cells, data_columns=["time"], index=False)
+                store.append("contacts", contacts, data_columns=["time"], index=False)
+        out = ps.run_stress_by_class("run", 0.0, 0.47165, 2.0, every=0.5,
+                                     results_dir=str(tmp_path))
+        # three frames in the window, stress / (alpha_SC L0^4) = / 16
+        assert out["SC0"].tolist() == [1 / 16] * 3
+        assert out["HC"].tolist() == [1.0] * 6
+        out = ps.run_stress_by_class("run", 0.0, 0.47165, 2.0, every=1.0,
+                                     results_dir=str(tmp_path))
+        assert len(out["SC1"]) == 2                     # t = 0 and 1
+
+    def test_the_gate_is_the_runs_hill(self):
+        import pt_stress_by_class as ps
+        assert ps.gate(0.01, 0.01) == pytest.approx(0.5)
+        assert ps.gate(0.02, 0.01) == pytest.approx(32 / 33)    # exponent 5
+        assert ps.gate(-1.0, 0.01) == 0.0
+
+    def test_the_proposed_grid_spans_sc0_p10_to_sc1_median(self):
+        import pt_stress_by_class as ps
+        rng = np.random.default_rng(0)
+        by_stage = {"E17.5": {"SC0": rng.uniform(0, 1, 1000), "SC1": rng.uniform(1, 2, 1000),
+                              "SC2+": rng.uniform(2, 3, 500), "HC": rng.uniform(3, 4, 300)}}
+        out = ps.report(by_stage)
+        g = out["proposed_grid"]
+        assert len(g) == ps.N_COARSE == 10
+        assert g[0] == pytest.approx(np.percentile(by_stage["E17.5"]["SC0"], 10))
+        assert g[-1] == pytest.approx(np.median(by_stage["E17.5"]["SC1"]))
+        assert out["pooled"]["ordered"] and out["stages"]["E17.5"]["ordered"]
+        row = out["gate_mean"]["pooled"]["%.10g" % g[-1]]
+        assert row["SC0"] < row["SC1"] < row["SC2+"] < row["HC"]

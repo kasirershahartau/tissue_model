@@ -1,0 +1,4 @@
+# Files that run on the Linux VM must keep LF endings even in a Windows
+# checkout (core.autocrlf), or bash reads every line with a trailing \r.
+*.sh      text eol=lf
+*.service text eol=lf

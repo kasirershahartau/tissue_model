@@ -1,12 +1,19 @@
 """The mechanosensitivity (pT) fit of the hybrid model, v3.
 
-    python pt_fit_v3.py --pilot --workers 4                  # cost and t0, pT = 0
-    python pt_fit_v3.py --pt 0 0.06 0.08 0.10 --workers 6    # simulate
-    python pt_fit_v3.py --pt 0 0.06 0.08 0.10 --score-only   # score what exists
-    python pt_fit_v3.py --t0-check --pilot                    # t0 vs the window
+    M="--mechanics mech_v3.json"
+    python pt_fit_v3.py $M --pt 0 --workers 6                  # the pT = 0 baseline
+    python pt_fit_v3.py $M --pt 0 --score-only                 # score what exists
+    python pt_fit_v3.py $M --pt 0 --t0-check                   # t0 vs the window
+    python pt_fit_v3.py $M --pt-grid 0.002 0.02 10 --workers 46    # coarse grid
+    python pt_fit_v3.py $M --fine-around 0.008 0.002 --workers 46  # 10x finer
     # re-run one run from its recorded seed into another results dir
-    # (TISSUE_RESULTS_DIR) and compare; --dense also saves every cycle in full
-    python pt_fit_v3.py --replay <run name> --from <fit results dir> [--dense]
+    # (TISSUE_RESULTS_DIR) and compare; --save-interval / --dense save more
+    python pt_fit_v3.py --replay <run name> --from <fit results dir> [--save-interval 1]
+    # re-run every run one pT was scored on, a full frame every time unit
+    python pt_fit_v3.py --reproduce <pT> --from <fit results dir> --workers 46
+
+(The pT numbers above are illustrative; the coarse range comes from
+pt_stress_by_class.py on the scored pT = 0 runs.)
 
 Two changes from the phase-1 hybrid model (decided 2026-11-25):
 
@@ -37,29 +44,52 @@ THE OBJECTIVE is J_patterns summed over the stages, score1 + score2 of
 :func:`post_processing.compare_full_model_differentiation_to_experiments`
 (J_initial and J_diff, SI Eq. 45), with each array's repeats averaged before
 the statistics (see ``score_psigma_pooled``). Score 3 is recorded, not fitted.
+ONE pT serves both stages.
 
-PARAMETERS. The lateral-inhibition values (pS, pR, and the Delta threshold pD,
-which is also the Atoh1 half-max that sets each cell's mechanics) are the
-E17.5 fit's, used for both stages; the mechanics are each stage's own fit, A0
-per cell as in the v3 mechanical fit. Both are inputs (``--li``,
-``--mechanics``). The PILOT_* values below are placeholders for the pilot
-only -- the phase-1 lateral-inhibition values (fitted at Hill exponent 3 and
-the phase-1 rates) and the v2 mechanical fit -- and the scoring refuses to
-run on them.
+WHAT COUNTS AS DIFFERENTIATION. A cell differentiated only if it is an SC at
+t0 and an HC at t0 + 40; a cell that switches and switches back in between did
+not. Reverse differentiation (HC at t0, SC at t0 + 40) is counted separately,
+per run and per stage, and is in no score.
+
+THE NO-DIFFERENTIATION PENALTY. A stage's J gets ``NO_DIFFERENTIATION_PENALTY``
+(1e6) added ONCE if any of its arrays shows no differentiation -- no cell SC
+at t0 and HC at t0 + 40 -- in ALL of its repeats (Michal's rule).
+
+PARAMETERS. The lateral-inhibition values are ``FIT_LI`` -- pS 0.35, pR 0.55
+and the Delta threshold pD 0.47165 (also the Atoh1 half-max that sets each
+cell's mechanics), Michal's LI-only fit's best pair, confirmed 2026-11-29 --
+the SAME for both stages, so E17.5 and P0 differ only in their initial arrays
+and their mechanics. The mechanics are each stage's own fit (``--mechanics``),
+A0 per cell as in the v3 mechanical fit; a fit that reports the dimensionless
+Gamma~ runs each array at Gamma~ L0^2.
 
 STORAGE. A full frame is ~5 MB (most of it virtual vertices), so a run keeps
 one every ``SAVE_INTERVAL`` (and its last) in ``history.hf5`` -- for
 inspection and resumes -- while ``cycles.h5`` records every cycle what the
-scoring reads (cycle_record): ~70 MB a run instead of ~2.7 GB.
+scoring reads (cycle_record): ~70 MB a run instead of ~2.7 GB. pT = 0 runs
+keep a full frame every time unit (``DENSE_SAVE_INTERVAL``, ~300 MB a run), and
+so does the reproduction of the best pT's runs (``--reproduce``).
+
+REPEATS. Every (array, pT) is scored on exactly ``N_REPEATS`` runs that reached
+the scoring end, since a different repeat count changes SEM_sim and so the
+scores. A run that fails is replaced by the next repeat number (4, 5, ...; at
+most ``MAX_REPLACEMENTS``), and the scoring takes the first N_REPEATS finished
+repeats in order. Seeds are COMMON RANDOM NUMBERS: a run's seed is derived
+from (stage, array, repeat) alone (:func:`run_seed`), so every pT starts from
+the same initial lateral-inhibition levels and the pT comparison is not
+blurred by seed noise.
 
 REPRODUCIBILITY. Every run records its seed (parameters.txt), and its inputs
-go to ``pt_fit_v3_runs<tag>.jsonl`` as it finishes. An interrupted run is
-resumed only from a frame whose resume state was saved, so its continuation is
-the original trajectory and the finished run is the one its seed gives.
-``--replay`` re-runs a run from its seed and checks the compact record and
-every shared full frame bit for bit; ``--dense`` makes the replay save EVERY
-cycle in full (the saving cadence does not touch the dynamics -- the replay
-checks that too), which is how to get full frames of the chosen pT's runs.
+go to ``pt_fit_v3_runs<tag>.jsonl`` as it finishes; each invocation's inputs,
+the mechanics file's sha256 and the code commit go to
+``pt_fit_v3_invocations<tag>.jsonl``. An interrupted run is resumed only from a
+frame whose resume state was saved, so its continuation is the original
+trajectory and the finished run is the one its seed gives. ``--replay``
+re-runs a run from its seed and checks the compact record and every shared
+full frame bit for bit; ``--dense`` makes the replay save EVERY cycle in full
+and ``--save-interval`` any whole number of cycles (the saving cadence does not
+touch the dynamics -- the replay checks that too). ``--reproduce PT`` does this
+for all the runs one pT was scored on.
 """
 import argparse
 import hashlib
@@ -87,8 +117,9 @@ STAGES = ("E17.5", "P0")
 LI_INTERVAL = 0.1
 #: Full frames every 5 units (and the last); every cycle goes to cycles.h5.
 SAVE_INTERVAL = 5.0
-#: Run end, in signalling time. PROVISIONAL until the pilot has measured
-#: where t0 falls: it must exceed the latest t0 by the 40-unit window.
+#: Run end, in signalling time, and the end every run is scored to.
+#: PROVISIONAL until the pT = 0 pass has measured where t0 falls: it must
+#: exceed the latest t0 by the 40-unit window (plus a margin).
 T_END = 60.0
 #: The mechanical fit's relaxation criterion.
 RELAX_STATISTIC = "median"
@@ -112,11 +143,20 @@ RUNS = "pt_fit_v3_runs%s.jsonl"
 SCORES = "pt_fit_v3_scores%s.json"
 OBJECTIVE_TERMS = ("score1", "score2")
 
-#: PILOT ONLY. Phase-1 lateral-inhibition values (fitted at l = 3 with the
-#: phase-1 rates), and the v2 mechanical fit (alpha_HC, Gamma_SC, R_gamma).
-PILOT_LI = {"pS": 0.1, "pR": 0.3, "pD": 0.355079}
-PILOT_MECHANICS = {"E17.5": {"alphaHC": 3.5, "gammaSC": 0.0105, "R_gamma": 6.746},
-                   "P0": {"alphaHC": 1.757, "gammaSC": 0.0105, "R_gamma": 3.851}}
+#: The lateral-inhibition parameters, the SAME for both stages: Michal's
+#: LI-only fit's best pair (minimal objective incl. the no-differentiation
+#: penalty) and its Delta threshold to 5 decimals. Confirmed 2026-11-29.
+FIT_LI = {"pS": 0.35, "pR": 0.55, "pD": 0.47165}
+#: Full-frame cadence of the pT = 0 runs and of the best pT's reproduction:
+#: every time unit (10 cycles).
+DENSE_SAVE_INTERVAL = 1.0
+#: Base of the derived seeds (run_seed): common random numbers across pT.
+SEED_BASE = 20261130
+#: The most replacement repeats one (array, pT) may use.
+MAX_REPLACEMENTS = 3
+#: Added once to a stage's J when one of its arrays never differentiates.
+NO_DIFFERENTIATION_PENALTY = 1e6
+INVOCATIONS = "pt_fit_v3_invocations%s.jsonl"
 
 
 def _gamma_sc(mech, initial):
@@ -133,7 +173,10 @@ def _gamma_sc(mech, initial):
 
 def _canonical(stage, initial, mech, li, pt, repeat):
     """Everything that makes two runs different models or different repeats.
-    t_end is NOT in it: a run asked to go further is extended in place."""
+    t_end is NOT in it: a run asked to go further is extended in place, and
+    neither is the full-frame cadence or the seed. Only the fitted mechanics
+    enter (:func:`mechanics_for_run`)."""
+    mech = mechanics_for_run(mech)
     return json.dumps({
         "v": 3, "stage": stage, "initial": initial, "repeat": int(repeat),
         "pt": round(float(pt), 10),
@@ -156,32 +199,90 @@ def run_name(stage, initial, mech, li, pt, repeat):
                                   int(repeat), digest)
 
 
-def build_tasks(stages, pts, mechanics, li, indices, repeats, t_end, seeds=None):
+def mechanics_for_run(mech):
+    """The fitted parameters a run takes, and nothing else: alphaHC, R_gamma
+    and the contractility -- the dimensionless ``gammaTilde`` when the fit
+    reports it (it then wins over any raw ``gammaSC`` beside it, e.g. a mean),
+    else ``gammaSC``. Anything else a best-pair file carries (J, chi^2, ...)
+    is dropped, so it can neither rename a run nor break the hash."""
+    gamma = "gammaTilde" if mech.get("gammaTilde") is not None else "gammaSC"
+    keys = ("alphaHC", "R_gamma", gamma)
+    missing = [k for k in keys if mech.get(k) is None]
+    if missing:
+        raise ValueError("mechanics %r lack %s" % (mech, ", ".join(missing)))
+    return {k: float(mech[k]) for k in keys}
+
+
+def load_mechanics(path, stages=STAGES):
+    """``{stage: mechanics_for_run(...)}`` from a best-pair JSON, and the
+    file's sha256 (recorded with every invocation)."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    data = json.loads(raw.decode("utf-8"))
+    missing = [s for s in stages if s not in data]
+    if missing:
+        raise ValueError("%s has no mechanics for %s" % (path, ", ".join(missing)))
+    return ({s: mechanics_for_run(data[s]) for s in stages},
+            hashlib.sha256(raw).hexdigest())
+
+
+def run_seed(stage, index, repeat, base=SEED_BASE):
+    """The seed of repeat ``repeat`` on ``stage``'s array ``index``. It does
+    NOT depend on pT (or the mechanics): common random numbers, so every pT
+    starts from the same initial lateral-inhibition levels and event order.
+    Through SeedSequence, as array_seed, so neighbouring repeats are
+    independent streams. Kept out of the run name, as every seed is."""
+    return int(np.random.SeedSequence(
+        [int(base), STAGES.index(stage), int(index), int(repeat)]).generate_state(1)[0])
+
+
+def save_interval_for(pt):
+    """Full-frame cadence: every time unit at pT = 0, else SAVE_INTERVAL."""
+    return DENSE_SAVE_INTERVAL if float(pt) == 0.0 else SAVE_INTERVAL
+
+
+def build_tasks(stages, pts, mechanics, li, indices, repeats, t_end,
+                save_interval=None):
+    """One task per (stage, pT, array, repeat). ``save_interval`` None means
+    :func:`save_interval_for` the task's pT."""
     tasks = []
     for stage in stages:
+        mech = mechanics_for_run(mechanics[stage])
         for pt in pts:
             for i in indices:
                 initial = initial_morphology_name(i, stage)
                 for r in repeats:
-                    name = run_name(stage, initial, mechanics[stage], li, pt, r)
+                    name = run_name(stage, initial, mech, li, pt, r)
                     tasks.append({"stage": stage, "initial": initial, "index": i,
                                   "pt": float(pt), "repeat": int(r), "name": name,
-                                  "mech": dict(mechanics[stage]), "li": dict(li),
+                                  "mech": dict(mech), "li": dict(li),
                                   "t_end": float(t_end),
-                                  "save_interval": SAVE_INTERVAL,
-                                  "seed": (seeds or {}).get(name)})
+                                  "save_interval": float(save_interval_for(pt)
+                                                         if save_interval is None
+                                                         else save_interval),
+                                  "seed": run_seed(stage, i, r)})
     return tasks
 
 
 def run_one(task):
     """One hybrid run, start to ``t_end`` (or a resume / extension of it).
     Never raises: a failure is a record, so one bad run cannot stop a pass."""
+    from run_model import _recorded_parameter, _recorded_L0
     m, li = task["mech"], task["li"]
     t = time.time()
     out = {k: task[k] for k in ("stage", "initial", "index", "pt", "repeat",
                                 "name", "t_end", "mech", "li", "save_interval")}
+    out["gammaSC_used"] = _gamma_sc(m, task["initial"])
     try:
-        run(_gamma_sc(m, task["initial"]), m["R_gamma"], m["alphaHC"], task["pt"],
+        # A folder made with another seed (e.g. before seeds were derived) is
+        # not this repeat: resuming or reusing it would break the common
+        # random numbers silently.
+        recorded = _recorded_parameter(os.path.join(RESULTS_DIR, task["name"]), "seed")
+        if (task.get("seed") is not None and recorded is not None
+                and int(recorded) != int(task["seed"])):
+            raise RuntimeError("%s was made with seed %s, not this repeat's %s"
+                               % (task["name"], recorded, task["seed"]))
+        run(out["gammaSC_used"], m["R_gamma"], m["alphaHC"], task["pt"],
             initial_sheet_name=task["initial"], name=task["name"],
             stress_dependent=task["pt"] > 0,
             dimensionless_stress=True,
@@ -205,6 +306,52 @@ def run_one(task):
         out["error"] = "%s: %s" % (type(exc).__name__, exc)
     out["wall_s"] = round(time.time() - t, 1)
     out.update(run_summary(task["name"]))
+    try:
+        out["L0"] = _recorded_L0(task["name"])
+    except Exception:                                           # noqa: BLE001
+        out["L0"] = None
+    out["t_last"] = last_cycle_time(task["name"])
+    return out
+
+
+def last_cycle_time(name):
+    """The last cycle ``cycles.h5`` holds (None without one)."""
+    path = os.path.join(RESULTS_DIR, name, cycle_record.CYCLES_FILE)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with pd.HDFStore(path, "r") as store:
+            t = store.select_column("cells", "time")
+            return float(t.max()) if len(t) else None
+    except Exception:                                           # noqa: BLE001
+        return None
+
+
+def run_finished(name, t_end):
+    """The run's record reaches ``t_end`` (to within half a cycle)."""
+    t = last_cycle_time(name)
+    return t is not None and t >= float(t_end) - 0.5 * LI_INTERVAL
+
+
+def candidate_repeats(repeats):
+    """The requested repeats, then the replacement numbers after them."""
+    repeats = [int(r) for r in repeats]
+    top = max(repeats)
+    return repeats + list(range(top + 1, top + 1 + MAX_REPLACEMENTS))
+
+
+def scored_repeats(stage, initial, mech, li, pt, repeats, t_end):
+    """The runs an (array, pT) is scored on: the first ``len(repeats)`` that
+    reached ``t_end``, in repeat order, replacements included. Fewer means
+    the point is incomplete."""
+    mech = mechanics_for_run(mech)
+    out = []
+    for r in candidate_repeats(repeats):
+        name = run_name(stage, initial, mech, li, pt, r)
+        if run_finished(name, t_end):
+            out.append(name)
+            if len(out) == len(repeats):
+                break
     return out
 
 
@@ -250,62 +397,170 @@ def simulate(tasks, workers, tag=""):
     with ProcessPoolExecutor(max_workers=workers) as pool:
         for res in pool.map(run_one, tasks):
             results.append(res)
-            with open(path, "a") as fh:
-                fh.write(json.dumps(res, default=float) + "\n")
+            _append_record(path, res)
             print("[pT fit] %s %s  %.0f s  %s" % (
                 "DONE  " if res["ok"] else "FAILED", res["name"], res["wall_s"],
                 res.get("error", "")), flush=True)
     return results
 
 
-def score(stages, pts, mechanics, li, indices, repeats, tag=""):
+def replacement_tasks(tasks, repeats):
+    """For every (stage, pT, array) of ``tasks`` with fewer than
+    ``len(repeats)`` runs at their t_end: the next replacement repeats needed
+    to make up the count, numbered after every repeat already tried (a
+    failed replacement is not retried; the next number is). None left when
+    the MAX_REPLACEMENTS numbers are used up -- that point stays incomplete
+    and the scoring says so."""
+    groups = {}
+    for t in tasks:
+        groups.setdefault((t["stage"], float(t["pt"]), t["index"]), t)
+    extra = []
+    for (stage, pt, i), t in sorted(groups.items()):
+        cands = candidate_repeats(repeats)
+        names = {r: run_name(stage, t["initial"], t["mech"], t["li"], pt, r) for r in cands}
+        done = [r for r in cands if run_finished(names[r], t["t_end"])]
+        tried = [r for r in cands if os.path.isdir(os.path.join(RESULTS_DIR, names[r]))]
+        need = len(repeats) - len(done)
+        if need <= 0:
+            continue
+        nxt = [r for r in cands if r > max([max(repeats)] + tried)][:need]
+        for r in nxt:
+            extra.append(dict(t, repeat=int(r), name=names[r],
+                              seed=run_seed(stage, i, r)))
+    return extra
+
+
+def simulate_with_replacements(tasks, repeats, workers, tag=""):
+    """``simulate`` the tasks, then replacement repeats until every point
+    has ``len(repeats)`` finished runs or its replacements are used up."""
+    results = simulate(tasks, workers, tag)
+    for _ in range(MAX_REPLACEMENTS):
+        extra = replacement_tasks(tasks, repeats)
+        if not extra:
+            break
+        print("[pT fit] %d replacement repeat(s): %s" % (
+            len(extra), ", ".join(t["name"] for t in extra)), flush=True)
+        results += simulate(extra, workers, tag)
+    groups = {(t["stage"], t["pt"], t["index"]): t for t in tasks}
+    short = [k for k, t in groups.items()
+             if len(scored_repeats(t["stage"], t["initial"], t["mech"], t["li"],
+                                   t["pt"], repeats, t["t_end"])) < len(repeats)]
+    if short:
+        print("[pT fit] INCOMPLETE after %d replacement(s): %s" % (
+            MAX_REPLACEMENTS, ", ".join("%s array %d pT %g" % (s, i, p)
+                                        for s, p, i in sorted(short))), flush=True)
+    return results
+
+
+def array_summary(per_run, groups, arrays):
+    """Per array: its runs' end-to-end forward (SC -> HC) and reverse
+    (HC -> SC) counts, their means, and whether it never differentiated."""
+    out = {}
+    for g, (grp, i) in enumerate(zip(groups, arrays)):
+        runs = [per_run[n] for n in grp]
+        fwd = [r["forward"] for r in runs]
+        rev = [r["reverse"] for r in runs]
+        hc0 = [r["n_hc_initial"] for r in runs]
+        out[str(i)] = {"runs": list(grp), "forward": fwd, "reverse": rev,
+                       "forward_mean": float(np.mean(fwd)),
+                       "reverse_mean": float(np.mean(rev)),
+                       "reverse_percent_of_t0_hcs": (100.0 * sum(rev) / sum(hc0)
+                                                     if sum(hc0) else float("nan")),
+                       "no_differentiation": all(f == 0 for f in fwd)}
+    return out
+
+
+def score(stages, pts, mechanics, li, indices, repeats, t_end=T_END, tag=""):
     """J_patterns per (pT, stage) with the 40-unit window; repeats of an array
-    are one data point. Writes ``pt_fit_v3_scores<tag>.json``."""
+    are one data point. Every run is read up to ``t_end`` only, so runs
+    extended further are scored on the same span as the rest, and each
+    (array, pT) on its first ``len(repeats)`` runs that reached ``t_end``
+    (:func:`scored_repeats`). A stage's J is score1 + score2, plus
+    ``NO_DIFFERENTIATION_PENALTY`` once if any array never differentiated in
+    any of its repeats. Writes ``pt_fit_v3_scores<tag>.json``."""
     out_path = os.path.join(RESULTS_DIR, SCORES % tag)
     scores = {}
     for pt in pts:
         key = "%.5f" % pt
         scores[key] = {}
         total = 0.0
+        complete = True
         for stage in stages:
-            groups = []
+            groups, arrays, incomplete = [], [], []
             for i in indices:
                 initial = initial_morphology_name(i, stage)
-                grp = [n for n in (run_name(stage, initial, mechanics[stage], li, pt, r)
-                                   for r in repeats)
-                       if os.path.isfile(os.path.join(RESULTS_DIR, n, cycle_record.CYCLES_FILE))]
+                grp = scored_repeats(stage, initial, mechanics[stage], li, pt,
+                                     repeats, t_end)
+                if len(grp) < len(repeats):
+                    incomplete.append(int(i))
                 if grp:
                     groups.append(grp)
+                    arrays.append(int(i))
             if not groups:
                 scores[key][stage] = None
                 total = float("nan")
+                complete = False
                 continue
             res = compare_full_model_differentiation_to_experiments(
                 stage, model_groups=groups, type_by="delta_level",
                 threshold=li["pD"], window=DIFFERENTIATION_WINDOW,
-                t0_sem_weighted=True, history_loader=load_run)
+                t0_sem_weighted=True,
+                history_loader=lambda n: load_run(n, t_max=t_end))
             res["n_arrays"] = len(groups)
             res["n_runs"] = sum(len(g) for g in groups)
+            res["incomplete_arrays"] = incomplete
+            res["complete"] = not incomplete
+            res["per_array"] = array_summary(res["per_run"], groups, arrays)
+            silent = [i for i, a in res["per_array"].items() if a["no_differentiation"]]
+            res["arrays_without_differentiation"] = silent
+            res["penalty"] = NO_DIFFERENTIATION_PENALTY if silent else 0.0
+            res["J"] = sum(res[t] for t in OBJECTIVE_TERMS) + res["penalty"]
+            res["forward_total"] = int(sum(r["forward"] for r in res["per_run"].values()))
+            res["reverse_total"] = int(sum(r["reverse"] for r in res["per_run"].values()))
+            if silent:
+                print("[pT fit] %s pT %g: array(s) %s never differentiate -> +%g"
+                      % (stage, pt, ", ".join(silent), NO_DIFFERENTIATION_PENALTY))
+            if incomplete:
+                print("[pT fit] %s pT %g: INCOMPLETE, array(s) %s have fewer than "
+                      "%d finished runs" % (stage, pt, incomplete, len(repeats)))
+            complete &= not incomplete
             scores[key][stage] = res
-            total += sum(res[t] for t in OBJECTIVE_TERMS)
+            total += res["J"]
         scores[key]["objective"] = total
+        scores[key]["complete"] = complete
         with open(out_path, "w") as fh:
             json.dump({"window": DIFFERENTIATION_WINDOW, "li_interval": LI_INTERVAL,
+                       "t_end": float(t_end),
                        "objective_terms": list(OBJECTIVE_TERMS), "li": li,
+                       "no_differentiation_penalty": NO_DIFFERENTIATION_PENALTY,
                        "mechanics": mechanics, "scores": scores},
                       fh, indent=1, default=float)
     print("[pT fit] wrote %s" % out_path)
     return scores
 
 
-def load_run(name):
+class _UpTo:
+    """A history seen only up to ``t_max``: the scoring reads nothing else."""
+
+    def __init__(self, history, t_max):
+        self._history = history
+        ts = np.asarray(history.time_stamps, float)
+        self.time_stamps = ts[ts <= float(t_max) + 1e-6 * max(1.0, float(t_max))]
+
+    def retrieve(self, t):
+        return self._history.retrieve(t)
+
+
+def load_run(name, t_max=None):
     """A run as the scoring reads it: its compact per-cycle record, or -- for a
     run made before the record existed, which saved every cycle in full --
-    its archive."""
+    its archive. ``t_max`` hides every frame after it."""
     path = os.path.join(RESULTS_DIR, name, cycle_record.CYCLES_FILE)
     if os.path.isfile(path):
-        return cycle_record.CycleHistory(path)
-    return load_history_file(name)
+        h = cycle_record.CycleHistory(path)
+    else:
+        h = load_history_file(name)
+    return h if t_max is None else _UpTo(h, t_max)
 
 
 def experimental_pair_targets(stage):
@@ -391,10 +646,15 @@ def compare_runs(original_dir, replay_dir):
     return out
 
 
-def replay(name, source_dir, dense=False):
-    """Re-run ``name`` from the seed and inputs recorded in ``source_dir``
-    into RESULTS_DIR, then compare it with the original. RESULTS_DIR must not
-    already hold the run (it would be reused, not re-simulated)."""
+def replay_task(name, source_dir, dense=False, save_interval=None, resume=False):
+    """The task that re-runs ``name`` from the seed and inputs recorded in
+    ``source_dir``, into RESULTS_DIR. ``dense`` saves every cycle in full,
+    ``save_interval`` any whole number of cycles; neither touches the
+    dynamics. RESULTS_DIR must not already hold the run (it would be reused,
+    not re-simulated) -- unless ``resume``: a reproduction cut short (a spot
+    eviction) then continues its own partial replay, whose resume state keeps
+    it on the original trajectory. A record line cut short by an eviction is
+    skipped."""
     from run_model import _recorded_parameter
     src = os.path.join(source_dir, name)
     seed = _recorded_parameter(src, "seed")
@@ -405,55 +665,185 @@ def replay(name, source_dir, dense=False):
         if fn.startswith("pt_fit_v3_runs") and fn.endswith(".jsonl"):
             with open(os.path.join(source_dir, fn)) as fh:
                 for line in fh:
-                    rec = json.loads(line)
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
                     if rec.get("name") == name and "mech" in rec:
                         task = rec
     if task is None:
         raise SystemExit("no run record for %s in %s" % (name, source_dir))
-    if os.path.exists(os.path.join(RESULTS_DIR, name)):
+    if not resume and os.path.exists(os.path.join(RESULTS_DIR, name)):
         raise SystemExit("%s already holds %s; replay into a results dir without it"
                          % (RESULTS_DIR, name))
     if not os.path.isdir(os.path.join(RESULTS_DIR, task["initial"])):
         raise SystemExit("the initial array %s is not in %s" % (task["initial"], RESULTS_DIR))
-    task = dict(task, seed=int(seed),
-                save_interval=LI_INTERVAL if dense else task.get("save_interval", SAVE_INTERVAL))
-    print("[pT fit] replaying %s with seed %d%s" % (name, seed, " (dense)" if dense else ""))
+    if dense:
+        interval = LI_INTERVAL
+    elif save_interval is not None:
+        interval = float(save_interval)
+    else:
+        interval = task.get("save_interval", SAVE_INTERVAL)
+    keep = ("stage", "initial", "index", "pt", "repeat", "name", "t_end",
+            "mech", "li")
+    return dict({k: task[k] for k in keep}, seed=int(seed), save_interval=interval)
+
+
+def check_replay(name, source_dir):
+    """Compare a replayed run in RESULTS_DIR with its original."""
+    checks = compare_runs(os.path.join(source_dir, name), os.path.join(RESULTS_DIR, name))
+    same = all(v for k, v in checks.items() if k != "shared_full_frames")
+    print("REPLAY %s %s: %s" % (name, "IDENTICAL" if same else "DIFFERS",
+                                ", ".join("%s=%s" % kv for kv in checks.items())))
+    return same, checks
+
+
+def replay(name, source_dir, dense=False, save_interval=None):
+    """Re-run ``name`` from its recorded seed and inputs into RESULTS_DIR,
+    then compare it with the original bit for bit."""
+    task = replay_task(name, source_dir, dense=dense, save_interval=save_interval)
+    print("[pT fit] replaying %s with seed %d, full frames every %g"
+          % (name, task["seed"], task["save_interval"]))
     res = run_one(task)
     if not res["ok"]:
         raise SystemExit("replay failed: %s" % res.get("error"))
-    checks = compare_runs(src, os.path.join(RESULTS_DIR, name))
-    same = all(v for k, v in checks.items() if k != "shared_full_frames")
-    print("REPLAY %s: %s" % ("IDENTICAL" if same else "DIFFERS",
-                             ", ".join("%s=%s" % kv for kv in checks.items())))
-    return same, checks
+    return check_replay(name, source_dir)
+
+
+def reproduce(pt, source_dir, workers, tag="", save_interval=DENSE_SAVE_INTERVAL):
+    """Re-run, from their seeds, every run that pT ``pt`` was SCORED on in
+    ``source_dir`` (its ``pt_fit_v3_scores<tag>.json``), into RESULTS_DIR with
+    a full frame every ``save_interval``, and check each against its original.
+    This is how the best pT's runs get the same data as the pT = 0 runs.
+    Restartable: a run already in RESULTS_DIR (from an interrupted
+    reproduction) is resumed or reused, not refused."""
+    with open(os.path.join(source_dir, SCORES % tag)) as fh:
+        scores = json.load(fh)["scores"]
+    key = "%.5f" % float(pt)
+    if key not in scores:
+        raise SystemExit("pT %s was not scored in %s (scored: %s)"
+                         % (key, source_dir, ", ".join(sorted(scores))))
+    names = [n for stage in STAGES if scores[key].get(stage)
+             for a in scores[key][stage]["per_array"].values() for n in a["runs"]]
+    tasks = [replay_task(n, source_dir, save_interval=save_interval, resume=True)
+             for n in names]
+    print("[pT fit] reproducing %d run(s) of pT %s, full frames every %g"
+          % (len(tasks), key, save_interval))
+    results = simulate(tasks, workers, tag + "_reproduce")
+    failed = [r["name"] for r in results if not r["ok"]]
+    differ = [n for n in names if n not in failed and not check_replay(n, source_dir)[0]]
+    print("[pT fit] reproduced %d of %d identically; failed %s; differ %s"
+          % (len(names) - len(failed) - len(differ), len(names), failed or "none",
+             differ or "none"))
+    return not failed and not differ
 
 
 def _f(x):
     return "-" if x is None else "%.3g" % x
 
 
+def pt_grid(start, stop, n):
+    """``n`` EQUALLY spaced pT values from ``start`` to ``stop`` (the coarse grid)."""
+    if int(n) < 2 or not float(stop) > float(start):
+        raise ValueError("a grid needs n >= 2 and stop > start")
+    return [round(float(v), 10) for v in np.linspace(float(start), float(stop), int(n))]
+
+
+def fine_grid(best, coarse_step, refine=10):
+    """The fine grid around the coarse optimum: ``refine`` times the coarse
+    resolution over best +- half a coarse step, i.e. best + k * step/refine for
+    k = -refine/2 .. refine/2 -- the best value and ``refine`` new ones (the
+    best is reused, not re-run). Values <= 0 are dropped: pT = 0 is the
+    ungated model, not a point of the gate's grid."""
+    step = float(coarse_step) / int(refine)
+    half = int(refine) // 2
+    vals = [round(float(best) + k * step, 10) for k in range(-half, half + 1)]
+    return [v for v in vals if v > 0]
+
+
+def _code_commit():
+    """HEAD and whether tracked files have uncommitted changes (None outside git)."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=here, capture_output=True,
+                              text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                                    cwd=here, capture_output=True, text=True,
+                                    check=True).stdout.strip())
+        return {"commit": head, "dirty": dirty}
+    except Exception:                                           # noqa: BLE001
+        return {"commit": None, "dirty": None}
+
+
+def record_invocation(tag, **fields):
+    """Append what this invocation ran with to ``pt_fit_v3_invocations<tag>.jsonl``."""
+    rec = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), results_dir=RESULTS_DIR,
+               code=_code_commit(), li_interval=LI_INTERVAL,
+               relax=[RELAX_STATISTIC, RELAX_THRESHOLD, MAX_RELAXATION_TIME],
+               init_li=INITIAL_LI_LEVEL, hill=HILL_EXPONENT,
+               rates=[TAU_N, TAU_D, BETA], stress_unit=STRESS_UNIT,
+               seed_base=SEED_BASE, **fields)
+    _append_record(os.path.join(RESULTS_DIR, INVOCATIONS % tag), rec)
+    return rec
+
+
+def _append_record(path, rec):
+    """Append one JSON line. A spot eviction can leave the last line cut short
+    with no newline; start a fresh line then, so this record is not glued onto
+    the fragment (the readers skip the fragment alone)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            cut = fh.read(1) != b"\n"
+    except OSError:          # missing or empty
+        cut = False
+    with open(path, "a") as fh:
+        fh.write(("\n" if cut else "") + json.dumps(rec, default=float) + "\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pt", type=float, nargs="+", default=[0.0])
+    grid = ap.add_mutually_exclusive_group()
+    grid.add_argument("--pt", type=float, nargs="+", default=None,
+                      help="explicit pT values (default: 0)")
+    grid.add_argument("--pt-grid", dest="pt_grid", type=float, nargs=3,
+                      metavar=("START", "STOP", "N"),
+                      help="the coarse grid: N equally spaced pT from START to STOP")
+    grid.add_argument("--fine-around", dest="fine_around", type=float, nargs=2,
+                      metavar=("BEST", "COARSE_STEP"),
+                      help="the fine grid: 10x the coarse resolution over "
+                           "BEST +- COARSE_STEP/2 (BEST included, reused)")
     ap.add_argument("--stage", nargs="+", default=list(STAGES), choices=list(STAGES))
     ap.add_argument("--indices", type=int, nargs="+", default=list(range(N_ARRAYS)))
     ap.add_argument("--repeats", type=int, nargs="+",
                     default=list(range(1, N_REPEATS + 1)))
-    ap.add_argument("--t-end", dest="t_end", type=float, default=T_END)
+    ap.add_argument("--t-end", dest="t_end", type=float, default=T_END,
+                    help="run end, and the end every run is scored to")
     ap.add_argument("--workers", type=int, default=1)
-    ap.add_argument("--li", type=float, nargs=3, metavar=("pS", "pR", "pD"))
+    ap.add_argument("--li", type=float, nargs=3, metavar=("pS", "pR", "pD"),
+                    help="override FIT_LI %s (both stages)" % (FIT_LI,))
     ap.add_argument("--mechanics", help="JSON file: {stage: {alphaHC, gammaSC | gammaTilde, "
                          "R_gamma}}; gammaTilde (the fit's dimensionless "
                          "Gamma~) is run as Gamma~ L0^2 per pattern")
+    ap.add_argument("--save-interval", dest="save_interval", type=float,
+                    help="full-frame cadence (a whole number of cycles); default "
+                         "%g at pT = 0, else %g" % (DENSE_SAVE_INTERVAL, SAVE_INTERVAL))
+    ap.add_argument("--no-replacements", dest="replacements", action="store_false",
+                    help="do not replace failed repeats")
     ap.add_argument("--tag", default="")
     ap.add_argument("--pilot", action="store_true",
-                    help="pT = 0, arrays 0-1, one repeat, PILOT_* parameters; "
-                         "reports cost and the unrestricted t0")
+                    help="pT = 0, arrays 0-1, one repeat: cost and the "
+                         "unrestricted t0 (not a fit point, never scored)")
     ap.add_argument("--score-only", dest="score_only", action="store_true")
     ap.add_argument("--t0-check", dest="t0_check", action="store_true",
                     help="t0 over all frames vs only where the window fits")
     ap.add_argument("--replay", metavar="RUN_NAME")
+    ap.add_argument("--reproduce", metavar="PT", type=float,
+                    help="re-run every run this pT was scored on (--from), with "
+                         "full frames every --save-interval (default %g)"
+                         % DENSE_SAVE_INTERVAL)
     ap.add_argument("--from", dest="source_dir")
     ap.add_argument("--dense", action="store_true",
                     help="with --replay: save every cycle in full")
@@ -463,45 +853,74 @@ def main(argv=None):
     if a.replay:
         if not a.source_dir:
             ap.error("--replay needs --from <the results dir holding the run>")
-        same, _ = replay(a.replay, a.source_dir, dense=a.dense)
+        same, _ = replay(a.replay, a.source_dir, dense=a.dense,
+                         save_interval=a.save_interval)
         return 0 if same else 1
+    if a.reproduce is not None:
+        if not a.source_dir:
+            ap.error("--reproduce needs --from <the fit's results dir>")
+        record_invocation(a.tag + "_reproduce", mode="reproduce", pt=a.reproduce,
+                          source_dir=a.source_dir)
+        ok = reproduce(a.reproduce, a.source_dir, max(1, a.workers), a.tag,
+                       save_interval=(DENSE_SAVE_INTERVAL if a.save_interval is None
+                                      else a.save_interval))
+        return 0 if ok else 1
 
+    if a.mechanics is None:
+        ap.error("--mechanics is required: the stages' fitted mechanics")
+    mechanics, mech_sha = load_mechanics(a.mechanics, a.stage)
+    li = dict(FIT_LI) if a.li is None else dict(zip(("pS", "pR", "pD"), a.li))
+    if li != FIT_LI:
+        print("[pT fit] WARNING: lateral-inhibition values %s differ from FIT_LI %s"
+              % (li, FIT_LI))
+    if a.pt_grid is not None:
+        pts = pt_grid(*a.pt_grid)
+    elif a.fine_around is not None:
+        pts = fine_grid(*a.fine_around)
+    else:
+        pts = [0.0] if a.pt is None else [float(p) for p in a.pt]
     if a.pilot:
-        li, mechanics = dict(PILOT_LI), {s: dict(v) for s, v in PILOT_MECHANICS.items()}
-        pts, indices, repeats = [0.0], (a.indices if a.indices != list(range(N_ARRAYS))
-                                        else [0, 1]), [1]
+        pts, repeats = [0.0], [1]
+        indices = a.indices if a.indices != list(range(N_ARRAYS)) else [0, 1]
         tag = a.tag or "_pilot"
     else:
-        if a.li is None or a.mechanics is None:
-            ap.error("--li and --mechanics are required outside --pilot: the "
-                     "PILOT_* values are placeholders, not fitted values")
-        li = dict(zip(("pS", "pR", "pD"), a.li))
-        with open(a.mechanics) as fh:
-            mechanics = json.load(fh)
-        pts, indices, repeats, tag = a.pt, a.indices, a.repeats, a.tag
+        indices, repeats, tag = a.indices, a.repeats, a.tag
 
-    tasks = build_tasks(a.stage, pts, mechanics, li, indices, repeats, a.t_end)
-    print("[pT fit] li %s | window %g | li_interval %g | t_end %g | %d run(s)"
-          % (li, DIFFERENTIATION_WINDOW, LI_INTERVAL, a.t_end, len(tasks)))
+    tasks = build_tasks(a.stage, pts, mechanics, li, indices, repeats, a.t_end,
+                        save_interval=a.save_interval)
+    print("[pT fit] li %s | pT %s | window %g | li_interval %g | t_end %g | %d run(s)"
+          % (li, pts, DIFFERENTIATION_WINDOW, LI_INTERVAL, a.t_end, len(tasks)))
+    for stage in a.stage:
+        print("[pT fit] %s mechanics %s" % (stage, mechanics[stage]))
     if a.dry_run:
         for t in tasks:
-            print("  ", t["name"])
+            print("   %s  seed %d  full frames every %g" % (t["name"], t["seed"],
+                                                          t["save_interval"]))
         return 0
     if a.t0_check:
         by_stage = {}
         for t in tasks:
             if os.path.isdir(os.path.join(RESULTS_DIR, t["name"])):
                 by_stage.setdefault(t["stage"], []).append(t["name"])
-        rows = t0_check(by_stage, li)
+        rows = t0_check(by_stage, li, loader=lambda n: load_run(n, t_max=a.t_end))
         with open(os.path.join(RESULTS_DIR, "pt_fit_v3_t0_check%s.json" % tag), "w") as fh:
             json.dump(rows, fh, indent=1, default=float)
         return 0 if all(r["consistent"] for r in rows) else 1
     if a.score_only:
         if a.pilot:
-            ap.error("the pilot is not scored: its parameters are placeholders")
-        score(a.stage, pts, mechanics, li, indices, repeats, tag)
+            ap.error("the pilot is not scored: one repeat of two arrays is a "
+                     "cost check, not a fit point")
+        score(a.stage, pts, mechanics, li, indices, repeats, a.t_end, tag)
         return 0
-    results = simulate(tasks, max(1, a.workers), tag)
+    record_invocation(tag, mode="simulate", argv=argv, pts=pts, stages=a.stage,
+                      indices=indices, repeats=repeats, t_end=a.t_end, li=li,
+                      mechanics=mechanics, mechanics_file=os.path.abspath(a.mechanics),
+                      mechanics_sha256=mech_sha, save_interval=a.save_interval,
+                      replacements=a.replacements and not a.pilot)
+    if a.replacements and not a.pilot:
+        results = simulate_with_replacements(tasks, repeats, max(1, a.workers), tag)
+    else:
+        results = simulate(tasks, max(1, a.workers), tag)
     if a.pilot:
         print("\n%-58s %7s %8s %7s %7s %7s" % ("run", "wall_s", "mech_t", "relax0",
                                               "relax~", "relaxmx"))
