@@ -66,16 +66,24 @@ PAIRS = [("HC:HC", "pct_HCHC_contacts_t0", "pct_HCHC_contacts"),
          ("HC:SC", "pct_HCSC_contacts_t0", "pct_HCSC_contacts")]
 # Colour carries what the bar IS — model or experiment, and which stage — so the
 # same source keeps its colour in both panels: (face, edge) per (is model, stage).
-STYLE = {(True, "E17.5"): ("turquoise", "green"),
-         (True, "P0"): ("orange", "orangered"),
+STYLE = {(True, "E17.5"): ("cyan", "blue"),
+         (True, "P0"): ("pink", "red"),
          (False, "E17.5"): ("cyan", "blue"),
          (False, "P0"): ("pink", "red")}
 STYLE_LABEL = {(True, "E17.5"): "model, E17.5", (True, "P0"): "model, P0",
                (False, "E17.5"): "experiment, E17.5",
                (False, "P0"): "experiment, P0"}
+# SCHEME (2026-12-02): colour carries the STAGE only (STYLE gives a model and the
+# experiment of a stage the same colours); hatch carries the SOURCE: experiment
+# blank, LI-only model '-', mechanics-only model and the full model at pT=0 '|',
+# full model at pT>0 '+'. Stress panels are white with a black edge and the same
+# hatches. gather() below and plot_mechanics_fit_violin.py apply the hatches; the
+# other plots keep their own hatch logic until migrated.
+HATCH = {"exp": None, "li": "-", "mech": "|", "pt0": "|", "pt": "+"}
+STAGE_STYLE = {"E17.5": STYLE[(False, "E17.5")], "P0": STYLE[(False, "P0")]}
 POINT_COLOUR = "gray"
-POINT_SIZE = {"model": 40, "exp": 100}  # 3 movies deserve bigger dots than 100 runs
-                                        # scatter's s is an AREA in points^2
+POINT_SIZE = {"model": 40, "exp": 40}   # one size everywhere (scatter's s is an
+                                        # AREA in points^2)
 STAT_COLOUR = "black"           # the mean star and its SEM whisker
 MEAN_MARKERSIZE = 10            # Line2D points (a diameter), not scatter's s
 ERROR_CAPSIZE = 10
@@ -144,7 +152,10 @@ def gather(li_dir=LI_DIR, results_dir=RESULTS_DIR):
             out.append(dict(index=i, stage=stage, kind=kind, label=label,
                             pair=pair, face=style[0], edge=style[1],
                             mean=m, sem=s, per_unit=per_unit, per_run=per_run,
-                            n_units=len(per_unit), unit=unit, n_runs=n_runs))
+                            n_units=len(per_unit), unit=unit, n_runs=n_runs,
+                            hatch=(HATCH["exp"] if kind == "exp" else HATCH["li"]
+                                   if kind == "li" else HATCH["pt"]
+                                   if sel.get("psigma", 0) > 0 else HATCH["pt0"])))
     return out
 
 

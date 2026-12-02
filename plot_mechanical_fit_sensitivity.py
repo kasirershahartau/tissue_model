@@ -26,7 +26,7 @@ that dips and rises again; a flat valley is a profile that stays low over a rang
 The dotted line is chi^2 = 1, the model one SEM from the experiment.
 
 Both panels read ``grid_fit_mechanics_v3_scores<tag>.json`` (per-point chi^2 per
-term) and the coarse-grid record beside it. ``--tag`` picks the fit: "_ssnear"
+term) and the coarse-grid record beside it. ``--tag`` picks the fit: "_gn" (default, dimensionless Gamma~) or "_ssnear"
 (default) or "" (the first, whole-sheet ablation rule).
 """
 import argparse
@@ -60,8 +60,15 @@ N_BINS = 14                # bins for the continuous gamma_SC profile
 
 
 def _parse(key):
+    """alphaHC, the stiffness value and R_gamma of a point key. The value is
+    gamma_SC in the raw-units fits (key ``gSC=``) and Gamma~_SC in the
+    dimensionless one (``gT=``); both are kept under ``gammaSC``."""
     a, g, r = (float(x.split("=")[1]) for x in key.split("|"))
     return dict(alphaHC=a, gammaSC=g, R_gamma=r)
+
+
+def _node(a, g, r):
+    return (round(a, 6), round(g, 8), round(r, 6))
 
 
 def load(tag, results_dir=MECH_FIT_DIR):
@@ -73,23 +80,27 @@ def load(tag, results_dir=MECH_FIT_DIR):
         with open(os.path.join(results_dir, "grid_fit_mechanics_v3_grid_%s%s.json"
                                % (stage, tag))) as fh:
             grid = json.load(fh)
-        bars = {(b["alphaHC"], b["R_gamma"]): b["gammaSC_bar"]
+        # the reference each fractional level multiplies, per (alpha_HC, R_gamma)
+        refs = {(b["alphaHC"], b["R_gamma"]):
+                b.get("gammaTilde_ref", b.get("gammaSC_bar"))
                 for b in grid["bars"]}
+        fractions = np.array(grid["fractions"])
         pts = []
         for key, rec in scores["per_stage"][stage].items():
             p = _parse(key)
             p["key"] = key
             p.update({t: rec["terms"][t] for t, _ in TERMS})
             pts.append(p)
-        coarse_keys = {"aHC=%.4f|gSC=%.5f|Rg=%.4f" % (p["alphaHC"], p["gammaSC"],
-                                                      p["R_gamma"])
-                       for p in grid["points"]}
-        coarse = [p for p in pts if p["key"] in coarse_keys]
+        coarse_nodes = {_node(q["alphaHC"], q.get("gammaTilde", q.get("gammaSC")),
+                              q["R_gamma"]) for q in grid["points"]}
+        coarse = [p for p in pts
+                  if _node(p["alphaHC"], p["gammaSC"], p["R_gamma"]) in coarse_nodes]
         for p in coarse:
-            # the grid's own fraction (1/3 ... 5/3): gamma_SC is rounded to 5
-            # decimals, so snap to the nearest fifth-third rather than compare floats
-            p["level"] = round(3 * p["gammaSC"] / bars[(p["alphaHC"], p["R_gamma"])]) / 3
-        out[stage] = dict(points=pts, coarse=coarse, bars=bars)
+            # the grid's own fraction of the reference (the value is rounded, so
+            # snap to the nearest level rather than compare floats)
+            ratio = p["gammaSC"] / refs[(p["alphaHC"], p["R_gamma"])]
+            p["level"] = float(fractions[np.argmin(np.abs(fractions - ratio))])
+        out[stage] = dict(points=pts, coarse=coarse, refs=refs)
     best = scores["ranked_pairs"][0]
     return out, best
 
@@ -274,8 +285,8 @@ def panel_c(fig, gs, data):
 def main():
     ap =argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tag", default="_ssnear",
-                    help='which v3 fit: "_ssnear" (default) or "" (whole-sheet rule)')
+    ap.add_argument("--tag", default="_gn",
+                    help='which v3 fit: "_gn" (default, dimensionless Gamma~), "_ssnear" or ""')
     ap.add_argument("--out", default=None,
                     help="output stem; both .png and .svg are written")
     a = ap.parse_args()
@@ -288,7 +299,9 @@ def main():
 
     def save(fig, letter):
         stem = os.path.splitext(a.out or os.path.join(
-            MECH_FIT_DIR, "mechanical_fit_sensitivity%s" % a.tag))[0]
+            MECH_FIT_DIR, "figures", "sensitivity_panel%s" % letter,
+            "mechanical_fit_sensitivity%s" % a.tag))[0]
+        os.makedirs(os.path.dirname(stem), exist_ok=True)
         for ext in ("png", "svg"):
             fig.savefig("%s_panel%s.%s" % (stem, letter, ext), dpi=200,
                         bbox_inches="tight")
