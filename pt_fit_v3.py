@@ -118,9 +118,11 @@ LI_INTERVAL = 0.1
 #: Full frames every 5 units (and the last); every cycle goes to cycles.h5.
 SAVE_INTERVAL = 5.0
 #: Run end, in signalling time, and the end every run is scored to.
-#: PROVISIONAL until the pT = 0 pass has measured where t0 falls: it must
-#: exceed the latest t0 by the 40-unit window (plus a margin).
-T_END = 60.0
+#: It must exceed the latest t0 by the 40-unit window plus a margin: the pT = 0
+#: pass (2026-12-02, run to 60) put t0 at 7.3-8.2 (E17.5) and 7.9-9.3 (P0), so
+#: 9.3 + 40 = 49.3, and 55 was chosen. Runs to 60 are scored to 55 unchanged
+#: (t_end is not in the folder hash).
+T_END = 55.0
 #: The mechanical fit's relaxation criterion.
 RELAX_STATISTIC = "median"
 RELAX_THRESHOLD = 1e-3

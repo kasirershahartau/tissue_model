@@ -26,7 +26,9 @@ files; never edit the code on the VM while a pass runs.
 - **Model.** Each cycle relaxes the mechanics, lateral inhibition frozen, to
   median vertex speed < 1e-3 for 4 steps. It then integrates the
   lateral-inhibition equations for a fixed 0.1 signalling-time units on the
-  relaxed geometry. The run ends at a fixed `T_END` (provisional: 60).
+  relaxed geometry. The run ends at a fixed `T_END` = **55** (the pT = 0
+  pass put the latest t0 at 9.3, and 9.3 + 40 = 49.3; its runs went to 60 and
+  are scored to 55).
 - **Parameters.** The lateral-inhibition values are fixed in the code
   (`FIT_LI`: pS 0.35, pR 0.55, pD 0.47165) and are the **same for both
   stages**; E17.5 and P0 differ only in their initial arrays and mechanics.
@@ -46,10 +48,13 @@ files; never edit the code on the VM while a pass runs.
   Seeds are derived from (stage, array, repeat), **not** from pT: every pT
   starts from the same initial levels (common random numbers).
 - **Size.** One pT value = 10 arrays × 3 repeats × 2 stages = **60 runs**, one
-  core each. The pT grid is **arithmetic**: a coarse pass of 10 equally spaced
+  core each. The pT grid is **arithmetic**: a coarse pass of equally spaced
   values (`--pt-grid`), then a fine pass at 10× the resolution around the best
   coarse value (`--fine-around`). Finished runs are reused, so every later
-  pass only simulates what is new.
+  pass only simulates what is new. **The chosen coarse grid is pT = 0.004 …
+  0.011 in steps of 0.001** (`--pt-grid 0.004 0.011 8`: 8 values, 480 runs),
+  wider than the script's proposal (0.00484 … 0.00677): the two stages'
+  stresses differ about twofold, so the proposal barely gated E17.5.
 - **Storage.** A run keeps `cycles.h5` (what the scoring reads, ~70 MB) and a
   full frame every 5 time units plus its last, for inspection and resumes:
   on the order of 100–150 MB a run, under ~10 GB per pT value. pT = 0 runs
@@ -291,14 +296,14 @@ All selected tests must pass. If `import post_processing` complains about
 `statistical_analysis`, say so: this fit is not expected to need it, and that
 would be a finding, not something to work around.
 
-The resolved plan, running nothing (START STOP from §7):
+The resolved plan, running nothing (the chosen coarse grid, §0):
 
 ```bash
-python pt_fit_v3.py --pt-grid START STOP 10 --mechanics mech_v3.json --t-end TEND --dry-run
+python pt_fit_v3.py --pt-grid 0.004 0.011 8 --mechanics mech_v3.json --t-end 55 --dry-run
 ```
 
 It prints `li {'pS': 0.35, 'pR': 0.55, 'pD': 0.47165} | pT [...] | window 40 |
-li_interval 0.1 | t_end ... | 600 run(s)`, each stage's mechanics, and the 600
+li_interval 0.1 | t_end 55 | 480 run(s)`, each stage's mechanics, and the 480
 run folder names (`hyb3_<array>_pT<pt>_r<repeat>_<hash>`) with their seeds.
 Check the `li`, the pT list, the mechanics and the run count. The hash covers
 the model, so changing any parameter makes new folders rather than silently
@@ -341,8 +346,8 @@ percentiles per stage and pooled, says whether the classes are ordered
 SC0 < SC1 < SC2+ < HC, and proposes **10 equally spaced pT from SC0's 10th
 percentile to SC1's median** (pooled, since one pT serves both stages), with
 the mean gate (the fraction of Delta production kept) of every class at every
-grid value. The aim is a pT that holds down SC0 only. Approve START and STOP
-before the pass; `--grid` tabulates the gate on any other list.
+grid value. The aim is a pT that holds down SC0 only. The user approves the
+grid before the pass (chosen: 0.004 … 0.011 by 0.001, §0); `--grid` tabulates the gate on any other list.
 
 **How a pass runs on the spot VM.** A pass is the file `/data/pt_pass.conf`:
 a name `PASS` and a function `pass_commands` holding the commands (joined with
@@ -355,16 +360,16 @@ original trajectory. The script refuses to start if `CODE_COMMIT` differs from
 the one the first pass copied into `/data/results` (the code changed between
 passes).
 
-**The coarse pass** (10 values, 600 runs). [VM] write the conf, enable, start:
+**The coarse pass** (8 values, 480 runs). [VM] write the conf, enable, start:
 
 ```bash
 cat > /data/pt_pass.conf <<'EOF'
 PASS=coarse
 pass_commands() {
-    python -u pt_fit_v3.py --pt-grid START STOP 10 --mechanics mech_v3.json \
-        --t-end TEND --workers 46 &&
-    python -u pt_fit_v3.py --pt-grid START STOP 10 --mechanics mech_v3.json \
-        --t-end TEND --score-only
+    python -u pt_fit_v3.py --pt-grid 0.004 0.011 8 --mechanics mech_v3.json \
+        --t-end 55 --workers 46 &&
+    python -u pt_fit_v3.py --pt-grid 0.004 0.011 8 --mechanics mech_v3.json \
+        --t-end 55 --score-only
 }
 EOF
 touch /data/PT_FIT_ENABLED
@@ -391,7 +396,7 @@ Add pT = 0 to the score with `--pt 0 ...` only if §6 said the local runs
 were reused or pT = 0 was run here.
 
 **The fine pass.** With BEST the coarse pass's best pT and STEP its spacing
-((STOP − START) / 9): 10× the resolution over BEST ± STEP/2, i.e. BEST and 10
+(0.001): 10× the resolution over BEST ± STEP/2, i.e. BEST and 10
 new values (another 600 runs; BEST is reused). Start the VM, then:
 
 ```bash
@@ -399,9 +404,9 @@ cat > /data/pt_pass.conf <<'EOF'
 PASS=fine
 pass_commands() {
     python -u pt_fit_v3.py --fine-around BEST STEP --mechanics mech_v3.json \
-        --t-end TEND --workers 46 &&
+        --t-end 55 --workers 46 &&
     python -u pt_fit_v3.py --fine-around BEST STEP --mechanics mech_v3.json \
-        --t-end TEND --score-only --tag _fine
+        --t-end 55 --score-only --tag _fine
 }
 EOF
 sudo systemctl start ptfit
@@ -516,7 +521,7 @@ commit; pass the same `--mechanics`, `--t-end` and pT list):
 set TISSUE_RESULTS_DIR=D:\kasirer\model_results\pt_fit_v3_vm
 set PYTHONPATH=%CD%;%CD%\tyssue\src
 set MPLBACKEND=Agg
-conda run -n tyssue python pt_fit_v3.py --pt-grid START STOP 10 --mechanics mech_v3.json --t-end TEND --score-only
+conda run -n tyssue python pt_fit_v3.py --pt-grid 0.004 0.011 8 --mechanics mech_v3.json --t-end 55 --score-only
 ```
 
 `--score-only` reads the experimental data from `EXPERIMENTAL_DATA_DIR`, which
