@@ -672,7 +672,8 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         steady_state_statistic="max", hill_exponent=HILL_EXPONENT,
         ablation_stop="steady", tau_n=TAU_N, tau_d=TAU_D, beta=BETA,
         fit_outputs_only=False, li_interval=None, max_relaxation_time=None,
-        steady_state_near_ablation=False, dimensionless_stress=False):
+        steady_state_near_ablation=False, dimensionless_stress=False,
+        ablation_time=None):
     """Run a simulation; optionally resume an interrupted one OR
     fork a fresh one from a chosen snapshot of an existing archive.
 
@@ -960,7 +961,9 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
     """
     # Sheet Parameters
 
-
+    if ablation_time is not None and name is None:
+        raise ValueError("an ablation_time run resumes a named run (a copy of "
+                         "its control); pass name explicitly")
     if name is None:
         # Short, bounded-length, unique folder name. The old long
         # ``periodic_from<initial>_gammaSC-...`` scheme compounded when runs
@@ -989,9 +992,12 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             steady_state_near_ablation=steady_state_near_ablation,
             dimensionless_stress=dimensionless_stress,
         )
-    elif ablated_cells is not None and len(ablated_cells) > 0:
+    elif (ablated_cells is not None and len(ablated_cells) > 0
+          and ablation_time is None):
         # Caller supplied an explicit ``name`` AND an ablation list: keep the
-        # historical behaviour of marking the ablation variant by suffix.
+        # historical behaviour of marking the ablation variant by suffix. Not
+        # with ablation_time, whose folder is the copy of a control it resumes
+        # and is named by the caller alone.
         name += "ablated"
         for cell in ablated_cells:
             name += "_%d" % cell
@@ -1113,10 +1119,13 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         if no_differentiation or only_differentiation:
             raise ValueError("li_interval couples mechanics and lateral "
                              "inhibition; it needs both to run")
-        if ablated_cells and ablation_stop == "removed":
-            raise ValueError("an ablation run with time-scale separation is "
-                             "not defined yet (the removal stop is a "
-                             "mechanical-time event)")
+        if ablated_cells and ablation_time is None:
+            raise ValueError(
+                "an ablation in a time-scale-separated run needs "
+                "ablation_time, the signalling time at which the cells are "
+                "removed (instantly on that clock: the cycle waits for the "
+                "removal). Without it the ablation would be a mechanical-time "
+                "event the signalling clock has no place for.")
         # Recorded as False so parameters.txt says what the run did: it goes
         # to t_end, and the solver's quasi-static trigger is replaced by the
         # relaxation before every cycle.
@@ -1124,6 +1133,20 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         quasi_static = False
     elif max_relaxation_time is not None:
         raise ValueError("max_relaxation_time only applies with li_interval")
+    if ablation_time is not None:
+        if li_interval is None:
+            raise ValueError("ablation_time only applies with li_interval")
+        if not ablated_cells:
+            raise ValueError("ablation_time needs ablated_cells: the persistent "
+                             "face ids of the cells to remove (not labels)")
+        if ablation_stop != "steady":
+            # The time-scale-separated ablation always waits for the removal;
+            # ablation_stop describes the mechanical-time stop, which does not
+            # apply, and a value other than the default would say otherwise.
+            raise ValueError("ablation_stop does not apply with ablation_time")
+        ablation_time = float(ablation_time)
+        if ablated_cells and any(int(c) != c for c in ablated_cells):
+            raise ValueError("ablated_cells must be integer face ids")
     # quasi_static_threshold is now a run() parameter (default
     # _DEFAULT_QUASI_STATIC_THRESHOLD) so the mechanics fit can relax base and
     # ablation runs to different cutoffs; it is folded into the folder hash above.
@@ -1380,7 +1403,12 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
     # nothing. Tell the two apart by the original run's own record, and refuse
     # the second -- loudly, because a run that quietly skips the ablation it
     # was asked for produces a plausible, wrong archive.
-    if continue_existing_run and ablated_cells and restore_resume_state:
+    # (An ablation_time run is the exception: its ablation is done by the solver
+    # at that time, not through the restored event queue, so adding it to a
+    # resume is exactly what it is for -- the resume from a COPY of a control
+    # that continues the control's own trajectory up to the ablation.)
+    if (continue_existing_run and ablated_cells and restore_resume_state
+            and ablation_time is None):
         original = _recorded_parameter(results_dir, "ablated_cells")
         if not original:
             raise ValueError(
@@ -1821,6 +1849,7 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                                  steady_state_statistic=steady_state_statistic,
                                  li_interval=li_interval,
                                  max_relaxation_time=max_relaxation_time,
+                                 ablation_time=ablation_time,
                                  continue_from_time=(continue_from_time if continue_existing_run else None))
         # ``inner.save_notch_delta(...)`` USED to write a pickle
         # side-file with the final LI levels for the next run to

@@ -8612,6 +8612,130 @@ class TestTimeScaleSeparation:
             self._solve(solver, li_step)
 
 
+class TestAblationInTimeScaleSeparation:
+    """``solve(ablation_time=..., on_ablate=...)``: removal is a mechanical
+    event, so on the signalling clock it is instantaneous -- the cycle at the
+    ablation time keeps its pre-ablation frame, tags the cells, and goes on
+    relaxing with the clock standing still until they are gone and the
+    relaxation criterion has held again; only then does its lateral-inhibition
+    step run. Stub mechanics as in TestTimeScaleSeparation; "gone" is a face
+    whose ``id`` is set to -1 after a fixed number of steps."""
+
+    TARGET = 2
+    GONE_AFTER = 5          # mechanical steps after the tagging
+
+    @classmethod
+    def _build(cls, monkeypatch, gone_after=None, **kw):
+        sheet, solver, state, li_step = TestTimeScaleSeparation._build(
+            monkeypatch, **kw)
+        sheet.face_df["id"] = np.arange(len(sheet.face_df), dtype=np.int64)
+        state.update(tagged_at=None, steps_since_tag=0, order=[], t_at_removal=None)
+        gone_after = cls.GONE_AFTER if gone_after is None else gone_after
+        plain_velocity = solver.ode_func
+
+        def velocity(t, pos):
+            if state["tagged_at"] is not None and state["t_at_removal"] is None:
+                state["steps_since_tag"] += 1
+                if gone_after >= 0 and state["steps_since_tag"] > gone_after:
+                    sheet.face_df.loc[sheet.face_df["id"] == cls.TARGET, "id"] = -1
+                    state["t_at_removal"] = float(solver.prev_t)
+                    state["order"].append("removed")
+            return plain_velocity(t, pos)
+
+        solver.ode_func = velocity
+        inner_li = li_step
+
+        def li(*a):
+            state["order"].append("li@%.1f" % solver.prev_t)
+            return inner_li(*a)
+
+        def on_ablate():
+            state["tagged_at"] = float(solver.prev_t)
+            state["order"].append("tagged")
+            return [cls.TARGET]
+        return sheet, solver, state, li, on_ablate
+
+    @staticmethod
+    def _solve(solver, li_step, on_ablate, ablation_time=0.2, **kw):
+        TestTimeScaleSeparation._solve(solver, li_step, ablation_time=ablation_time,
+                                       on_ablate=on_ablate, **kw)
+
+    def test_the_cell_goes_before_the_cycles_lateral_inhibition_step(
+            self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        self._solve(solver, li, on_ablate)
+        # tagged on the 0.2 cycle, removed on the SAME signalling time, and only
+        # then the 0.2 lateral-inhibition step
+        assert state["tagged_at"] == pytest.approx(0.2)
+        assert state["t_at_removal"] == pytest.approx(0.2)
+        order = state["order"]
+        assert order.index("tagged") < order.index("removed") < order.index("li@0.2")
+        assert order.count("tagged") == 1
+        # the other cycles are untouched
+        assert [o for o in order if o.startswith("li@")] == [
+            "li@0.0", "li@0.1", "li@0.2", "li@0.3", "li@0.4"]
+        assert solver.prev_t == pytest.approx(0.5)
+
+    def test_the_pre_ablation_frame_is_kept_once(self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        self._solve(solver, li, on_ablate)
+        stamps = [round(float(t), 9) for t in solver.history.time_stamps]
+        assert stamps.count(0.2) == 1            # no second frame at that time
+        assert sorted(set(stamps)) == [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+
+    def test_it_relaxes_again_after_the_removal(self, monkeypatch):
+        """Removing the cell is a perturbation: the lateral-inhibition step must
+        wait for a FRESH run of steady steps, not for the streak that was
+        already running when the cell was tagged."""
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        base = TestTimeScaleSeparation._build(monkeypatch)
+        TestTimeScaleSeparation._solve(base[1], base[3])
+        plain_steps = base[1]._loop_state["tss_mech_t"]
+        self._solve(solver, li, on_ablate)
+        # more mechanical time than the same run without the ablation
+        assert solver._loop_state["tss_mech_t"] > plain_steps + 0.04
+
+    def test_a_cell_that_never_goes_raises(self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(
+            monkeypatch, gone_after=-1, decay=1.0)       # -1: never removed
+        with pytest.raises(RuntimeError, match="ablation did not complete"):
+            self._solve(solver, li, on_ablate, max_relaxation_time=0.5)
+        assert state["t_at_removal"] is None
+
+    def test_a_run_that_starts_at_the_ablation_time_is_refused(self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        solver.prev_t = 0.2
+        with pytest.raises(ValueError, match="not before its ablation_time"):
+            self._solve(solver, li, on_ablate)
+        assert state["tagged_at"] is None
+
+    def test_off_the_cycle_grid_and_without_the_step_are_refused(self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        with pytest.raises(ValueError, match="multiple of li_interval"):
+            self._solve(solver, li, on_ablate, ablation_time=0.25)
+        with pytest.raises(ValueError, match="on_ablate"):
+            self._solve(solver, li, None)
+        with pytest.raises(ValueError, match="after tf"):
+            self._solve(solver, li, on_ablate, ablation_time=0.9)
+
+    def test_it_is_for_time_scale_separated_runs_only(self, monkeypatch):
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        with pytest.raises(ValueError, match="li_interval"):
+            solver.solve(tf=0.5, dt=0.01, max_displacement=1e9,
+                         ablation_time=0.2, on_ablate=on_ablate)
+
+    def test_without_it_nothing_changes(self, monkeypatch):
+        """No ablation_time: the same lateral-inhibition times and frames as the
+        plain time-scale-separated run."""
+        a = TestTimeScaleSeparation._build(monkeypatch)
+        TestTimeScaleSeparation._solve(a[1], a[3])
+        sheet, solver, state, li, on_ablate = self._build(monkeypatch)
+        TestTimeScaleSeparation._solve(solver, li)
+        assert [o for o in state["order"] if o.startswith("li@")] == [
+            "li@%.1f" % t for t in a[2]["calls"]]
+        assert state["tagged_at"] is None
+
+
 class TestDimensionlessStressGate:
     """run(dimensionless_stress=True): the mechanosensitive gate reads the
     face stress over alpha_SC L0^4 (lengths in units of the mean initial
@@ -8757,6 +8881,60 @@ class TestTimeScaleSeparationInRun:
         assert seen["quasi_static"] is False
         assert run_model._recorded_parameter(
             str(tmp_path / "tss_plumbing"), "li_interval") == 0.1
+
+    def _ablate(self, tmp_path, monkeypatch, **kw):
+        import run_model
+        from inner_ear_model import InnerEarModel
+        seen = {}
+
+        def fake_simulate(self, **kws):
+            seen.update(kws)
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(InnerEarModel, "simulate", fake_simulate)
+        monkeypatch.setattr(run_model, "RESULTS_DIR", str(tmp_path))
+        args = dict(li_interval=0.1, t_end=0.5, quasi_static_threshold=1e-3,
+                    steady_state_statistic="median", line_tension=None,
+                    max_relaxation_time=40, fit_outputs_only=True, seed=1,
+                    name="abl_plumbing")
+        args.update(kw)
+        with pytest.raises(RuntimeError, match="stop here"):
+            run_model.run(0.0105, 6.746, 3.5, 0, None, **args)
+        return seen
+
+    def test_an_ablation_reaches_the_model_with_its_time(self, tmp_path, monkeypatch):
+        seen = self._ablate(tmp_path, monkeypatch, ablated_cells=[7],
+                            ablation_time=0.2)
+        assert seen["ablation_time"] == 0.2
+        assert list(seen["ablated_cells"]) == [7]
+        assert seen["li_interval"] == 0.1
+        # the name is the caller's, with no "ablated_7" suffix: it is the copy
+        # of a control that the run resumes
+        import os
+        assert os.path.isdir(str(tmp_path / "abl_plumbing"))
+
+    def test_an_ablation_without_its_time_is_refused(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="needs ablation_time"):
+            self._ablate(tmp_path, monkeypatch, ablated_cells=[7])
+
+    def test_the_time_without_the_rest_is_refused(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="only applies with li_interval"):
+            self._ablate(tmp_path, monkeypatch, ablated_cells=[7],
+                         ablation_time=0.2, li_interval=None,
+                         max_relaxation_time=None)
+        with pytest.raises(ValueError, match="needs ablated_cells"):
+            self._ablate(tmp_path, monkeypatch, ablation_time=0.2)
+        with pytest.raises(ValueError, match="name explicitly"):
+            self._ablate(tmp_path, monkeypatch, ablated_cells=[7],
+                         ablation_time=0.2, name=None)
+        with pytest.raises(ValueError, match="does not apply"):
+            self._ablate(tmp_path, monkeypatch, ablated_cells=[7],
+                         ablation_time=0.2, ablation_stop="removed")
+
+    def test_without_it_a_time_scale_separated_run_is_unchanged(
+            self, tmp_path, monkeypatch):
+        seen = self._ablate(tmp_path, monkeypatch)
+        assert seen["ablation_time"] is None
 
 
 class TestDifferentiationWindow:

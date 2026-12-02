@@ -1241,9 +1241,18 @@ class InnerEarModel:
                  max_wall_seconds=None, min_progress_rate=None, progress_window_seconds=30.0,
                  restore_resume_state=True, steady_state_statistic="max",
                  stop_when_removed=None, li_interval=None,
-                 max_relaxation_time=None, steady_state_face_ids=None):
+                 max_relaxation_time=None, steady_state_face_ids=None,
+                 ablation_time=None):
         """Run the simulation until ``t_end`` (or, if
         ``until_steady_state`` is True, until the dynamics settle).
+
+        ``ablation_time`` (with ``li_interval``) ablates ``ablated_cells`` --
+        persistent face ``id`` values in this mode, not face labels -- at that
+        signalling time, from inside the solver: the cells are tagged when the
+        cycle at that time has relaxed, and the cycle waits for their removal
+        (``IVPSolver.solve``). The ablation never goes through the event
+        manager, so a RESUME of an earlier run can add one without touching the
+        restored event queue or the RNG stream.
 
         ``li_interval`` switches on TIME-SCALE SEPARATION (see
         ``IVPSolver.solve``): the mechanics is relaxed to
@@ -1389,6 +1398,32 @@ class InnerEarModel:
                                                                                                            atoh_by_repressor=atoh_by_repressor))
             else:
                 manager.append(self.lateral_inhibition_model.get_differentiation_function(dt=dt))
+        on_ablate = None
+        if ablation_time is not None:
+            if li_interval is None:
+                raise ValueError("ablation_time is for a time-scale-separated "
+                                 "run: pass li_interval")
+            if not len(ablated_cells):
+                raise ValueError("ablation_time needs ablated_cells (face ids)")
+            if not delaminations or only_differentiation:
+                # The removal is the delamination handler's: it takes a tagged
+                # cell out once it has shrunk to a triangle or to no area.
+                raise ValueError("an ablation needs delaminations=True and the "
+                                 "mechanics running to remove the cell")
+            _target_ids = [int(c) for c in ablated_cells]
+
+            def on_ablate():
+                fd = self.sheet.face_df
+                labels = fd.index[fd["id"].isin(_target_ids)].tolist()
+                if len(labels) != len(set(_target_ids)):
+                    raise RuntimeError(
+                        "cannot ablate ids %s at the ablation time: %d of them "
+                        "are faces of the sheet" % (_target_ids, len(labels)))
+                for label in labels:
+                    self.topological_events_handler.get_ablation_function(
+                        label, shrink_rate=delamination_rate,
+                        critical_area=delamination_area)(self.sheet, manager)
+                return [int(fd.at[lb, "id"]) for lb in labels]
         if aging_sensitivity:
             manager.append(self.lateral_inhibition_model.get_aging_sensitivity_function(rate=sensitivity_aging_rate, dt=dt))
         if not only_differentiation:
@@ -1415,7 +1450,7 @@ class InnerEarModel:
             if delaminations:
                 manager.append(self.topological_events_handler.get_delamination_function(crit_area=delamination_area,
                                                                                          shrink_rate=delamination_rate))
-            if len(ablated_cells) > 0:
+            if len(ablated_cells) > 0 and ablation_time is None:
                 for cell in ablated_cells:
                     manager.append(
                         self.topological_events_handler.get_ablation_function(cell, shrink_rate=delamination_rate,
@@ -1615,6 +1650,7 @@ class InnerEarModel:
             max_relaxation_time=max_relaxation_time,
             on_cycle=on_cycle,
             steady_state_face_ids=steady_state_face_ids,
+            ablation_time=ablation_time, on_ablate=on_ablate,
         )
         # fig, ax = plot_forces(self.sheet, geom, model, ['x', 'y'], 1)
         # plt.show()

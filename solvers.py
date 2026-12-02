@@ -35,6 +35,10 @@ import resume_state
 # Logged when ``stop_when_removed`` ends a run; run_model reads it back to tell
 # an ablation run that ended on its protocol from one that ran out of time.
 REMOVAL_STOP_MARKER = "ablated cells removed at t="
+# Logged by a time-scale-separated run's ablation (ablation_time): the cells are
+# tagged (START) and gone (DONE) at one and the same signalling time.
+ABLATION_START_MARKER = "ablation start: "
+ABLATION_DONE_MARKER = "ablation done: "
 
 
 def count_folded_faces(eptm, tol=0.3):
@@ -206,9 +210,29 @@ class IVPSolver(EulerSolver):
               max_wall_seconds=None, min_progress_rate=None,
               progress_window_seconds=30.0, stop_when_removed=None,
               li_interval=None, li_step=None, max_relaxation_time=None,
-              on_cycle=None, steady_state_face_ids=None):
+              on_cycle=None, steady_state_face_ids=None,
+              ablation_time=None, on_ablate=None):
         """Solves the ODE from the current time to tf with ADAPTIVE dt
         and edge-crossing safety nets.
+
+        ABLATION IN A TIME-SCALE-SEPARATED RUN (``ablation_time``,
+        ``on_ablate``). Removal is a mechanical event, so on the signalling
+        clock it is instantaneous. When the loop reaches the cycle at
+        ``ablation_time`` and that cycle's mechanics has relaxed, it (1) records
+        the relaxed PRE-ablation frame, (2) calls ``on_ablate()``, which tags
+        the cells and returns their persistent ``id`` values, and (3) goes on
+        relaxing with the signalling clock standing still, until none of those
+        ids is left AND the relaxation criterion has held again for
+        ``steady_state_min_steps`` steps. Only then does the cycle's
+        lateral-inhibition step run, on the geometry without the cell. The
+        cycle's own relaxed record (``on_cycle``) is written after the removal,
+        and its history frame is NOT written again: the pre-ablation frame
+        already holds that time stamp. A relaxation that reaches
+        ``max_relaxation_time`` while the cells are still present raises: an
+        ablation that did not happen must never be scored as one that did.
+        The run must start strictly BEFORE ``ablation_time`` (a resume from
+        the frame at ``ablation_time`` itself cannot tell whether the ablation
+        has been done), and ``ablation_time`` lies on the cycle grid.
 
         TIME-SCALE SEPARATION (``li_interval``). Mechanical relaxation takes
         minutes and Notch signalling hours, so the hybrid model treats the
@@ -405,6 +429,29 @@ class IVPSolver(EulerSolver):
                         "save_interval %r is not a whole number of "
                         "li_interval %r cycles" % (save_interval, li_interval))
             save_interval = save_every_cycles * li_interval
+        abl_pending = ablation_time is not None
+        abl_cycle = None
+        if abl_pending:
+            if not tss:
+                raise ValueError("ablation_time is for a time-scale-separated "
+                                 "run (li_interval); other runs ablate through "
+                                 "the event manager")
+            if on_ablate is None:
+                raise ValueError("ablation_time needs on_ablate, the callable "
+                                 "that tags the cells and returns their ids")
+            if stop_when_removed is not None:
+                raise ValueError("ablation_time and stop_when_removed are two "
+                                 "ways of ending on a removal; pass one")
+            abl_cycle = int(round(float(ablation_time) / li_interval))
+            if abs(abl_cycle * li_interval - float(ablation_time)) > 1e-9 * max(
+                    1.0, float(ablation_time)):
+                raise ValueError("ablation_time %r is not a multiple of "
+                                 "li_interval %r" % (ablation_time, li_interval))
+            if abl_cycle * li_interval > float(tf) + 1e-9:
+                raise ValueError("ablation_time %r is after tf %r"
+                                 % (ablation_time, tf))
+        abl_wait_ids = None        # ids still to be removed after the tagging
+        abl_done_cycle = None      # the cycle whose history frame is not repeated
         removal_ids = (None if stop_when_removed is None
                        else np.asarray(list(stop_when_removed), dtype=np.int64))
         if removal_ids is not None and "id" not in self.eptm.face_df.columns:
@@ -606,6 +653,13 @@ class IVPSolver(EulerSolver):
         # lateral-inhibition step, so the continuation does the same rather
         # than relax an already relaxed tissue a second time. A frame already
         # at tf is the finished run's last; there is nothing left to do.
+        if abl_pending and tss_cycle >= abl_cycle:
+            raise ValueError(
+                "the run starts at t=%g, not before its ablation_time %g: a "
+                "frame at or after that time cannot say whether the ablation "
+                "was done (resume from an earlier frame, or from this one "
+                "without ablation_time if it is already done)"
+                % (current_t, float(ablation_time)))
         if tss and tss_li_pending:
             if current_t >= tf - _tss_eps:
                 tss_done = True
@@ -926,6 +980,44 @@ class IVPSolver(EulerSolver):
                     relaxed = steady_streak >= steady_state_min_steps
                     capped = (not relaxed and max_relaxation_time is not None
                               and tss_relax_t >= max_relaxation_time)
+                    if abl_pending and tss_cycle == abl_cycle and (relaxed or capped):
+                        # The cycle at the ablation time has relaxed: keep that
+                        # PRE-ablation frame, tag the cells, and relax again.
+                        tss_li_pending = 1
+                        _record(current_t, dt)
+                        abl_wait_ids = np.asarray(list(on_ablate()), dtype=np.int64)
+                        abl_pending = False
+                        abl_done_cycle = tss_cycle
+                        tss_li_pending = 0
+                        tss_relax_t = 0.0
+                        tss_relax_steps = 0
+                        steady_streak = 0
+                        relaxed = capped = False
+                        log.info("%scycle %d, LI time %g: pre-ablation frame "
+                                 "recorded; ablated ids %s, relaxing until "
+                                 "they are gone", ABLATION_START_MARKER,
+                                 tss_cycle, current_t, abl_wait_ids.tolist())
+                    elif abl_wait_ids is not None:
+                        # Removal in progress on a stopped signalling clock.
+                        _ids = self.eptm.face_df["id"].to_numpy(np.int64)
+                        if np.isin(abl_wait_ids, _ids).any():
+                            if (max_relaxation_time is not None
+                                    and tss_relax_t >= max_relaxation_time):
+                                raise RuntimeError(
+                                    "ablated cell(s) %s still present after %g "
+                                    "mechanical time units (the relaxation cap) at "
+                                    "LI time %g: the ablation did not complete"
+                                    % (abl_wait_ids[np.isin(abl_wait_ids, _ids)]
+                                       .tolist(), tss_relax_t, current_t))
+                            relaxed = capped = False
+                        else:
+                            log.info("%scycle %d, LI time %g: cells %s removed "
+                                     "after %g mechanical time units",
+                                     ABLATION_DONE_MARKER, tss_cycle, current_t,
+                                     abl_wait_ids.tolist(), tss_relax_t)
+                            abl_wait_ids = None
+                            steady_streak = 0       # a fresh relaxation, on the new geometry
+                            relaxed = capped = False
                     if relaxed or capped:
                         if capped:
                             tss_capped += 1
@@ -945,7 +1037,8 @@ class IVPSolver(EulerSolver):
                         tss_li_pending = 1
                         if on_cycle is not None:
                             on_cycle(current_t)
-                        if final or tss_cycle % save_every_cycles == 0:
+                        if ((final or tss_cycle % save_every_cycles == 0)
+                                and tss_cycle != abl_done_cycle):
                             _record(current_t, dt)
                         if final:
                             tss_done = True
