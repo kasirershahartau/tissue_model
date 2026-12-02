@@ -580,6 +580,21 @@ def experimental_pair_targets(stage):
     return pairs.mean(axis=0), pairs.std(axis=0, ddof=1) / np.sqrt(len(pairs))
 
 
+def t0_check_runs(stages, pts, mechanics, li, indices, repeats, t_end):
+    """The runs the t0 check reads: exactly the ones ``score`` reads
+    (:func:`scored_repeats`). A run that crashed before ``t_end`` has no frame
+    where the window fits, so checking every folder on disk -- as this used
+    to -- raised on the first crashed run."""
+    by_stage = {}
+    for pt in pts:
+        for stage in stages:
+            for i in indices:
+                by_stage.setdefault(stage, []).extend(scored_repeats(
+                    stage, initial_morphology_name(i, stage), mechanics[stage], li,
+                    pt, repeats, t_end))
+    return by_stage
+
+
 def t0_check(names_by_stage, li, window=DIFFERENTIATION_WINDOW, loader=None):
     """The self-consistency check: each run's t0 chosen over ALL its frames
     against t0 chosen only where the window fits (t <= t_last - window),
@@ -898,10 +913,7 @@ def main(argv=None):
                                                           t["save_interval"]))
         return 0
     if a.t0_check:
-        by_stage = {}
-        for t in tasks:
-            if os.path.isdir(os.path.join(RESULTS_DIR, t["name"])):
-                by_stage.setdefault(t["stage"], []).append(t["name"])
+        by_stage = t0_check_runs(a.stage, pts, mechanics, li, indices, repeats, a.t_end)
         rows = t0_check(by_stage, li, loader=lambda n: load_run(n, t_max=a.t_end))
         with open(os.path.join(RESULTS_DIR, "pt_fit_v3_t0_check%s.json" % tag), "w") as fh:
             json.dump(rows, fh, indent=1, default=float)

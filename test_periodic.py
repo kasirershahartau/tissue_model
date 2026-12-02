@@ -4391,6 +4391,89 @@ class TestSolverActiveVerts:
         pos_after = solver.current_pos
         assert pos_after.size == 2 * len(sheet.vert_df)
 
+    @staticmethod
+    def _solver_on_small_sheet(name):
+        np.random.seed(0)
+        sheet = VirtualSheet.planar_virtual_sheet_2d(
+            name, nx=2, ny=2, distx=1.0, disty=1.0,
+            maximal_bond_length=0.2, minimal_bond_length=0.05,
+            periodic=True, draw_debug=False,
+        )
+        from inner_ear_model import InnerEarModel
+        InnerEarModel(
+            sheet,
+            tension={('HC', 'HC'): 0.05, ('HC', 'SC'): 0.05, ('SC', 'SC'): 0.05},
+            repulsion={'HC': 0., 'SC': 0.}, repulsion_distance={'HC': 0., 'SC': 0.},
+            preferred_area={'HC': 0.5, 'SC': 0.5},
+            contractility={'HC': 0.1, 'SC': 0.1},
+            elasticity={'HC': 1., 'SC': 1.},
+            differentiation_threshold=0.5,
+        )
+        from solvers import IVPSolver
+        from tyssue.dynamics import model_factory
+        from tyssue.dynamics.effectors import FaceContractility, FaceAreaElasticity
+        sheet.vert_df["viscosity"] = 1
+        solver = IVPSolver(
+            None, sheet, sheet.geom,
+            model_factory([FaceContractility, FaceAreaElasticity]),
+            manager=None, history=None,
+        )
+        solver._refresh_active_verts()
+        return sheet, solver
+
+    def test_a_spike_tip_left_by_the_healer_is_dropped_before_the_forces(self):
+        """P0 array 7 at pT = 0 died at t = 6.5 in every seed: get_opposite's
+        antenna-spike healer peeled a spike's half-edges AFTER the
+        intercalation resync's reset_index, leaving the tip vertex on no
+        edge; it has no gradient row, so ode_func raised "[...] not in index"
+        down to the dt floor. Build that spike (one vertex hanging off A,
+        shared by both faces of the edge A-B), let get_opposite peel it, and
+        check the solver's cleanup makes the forces evaluable again."""
+        sheet, solver = self._solver_on_small_sheet("p2x2_spike")
+        area_before = sheet.face_df["area"].to_numpy().copy()
+        e = sheet.edge_df
+        ab = e[(e["opposite"] >= 0)].index[0]
+        a, b = int(e.at[ab, "srce"]), int(e.at[ab, "trgt"])
+        f1 = int(e.at[ab, "face"])
+        f2 = int(e.at[int(e.at[ab, "opposite"]), "face"])
+        v = int(sheet.vert_df.index.max()) + 1
+        sheet.vert_df.loc[v] = sheet.vert_df.loc[a]
+        sheet.vert_df.loc[v, "x"] += 0.01
+        rows = []
+        for f in (f1, f2):
+            for s, t in ((a, v), (v, a)):
+                r = e.loc[ab].copy()
+                r["srce"], r["trgt"], r["face"] = s, t, f
+                rows.append(r)
+        start = int(e.index.max()) + 1
+        add = pd.DataFrame(rows, index=pd.RangeIndex(start, start + len(rows)))
+        sheet.edge_df = pd.concat([e, add])
+        sheet.edge_df.index.name = "edge"
+        assert sheet.edge_df[["srce", "trgt"]].duplicated().any()
+
+        sheet.get_opposite()                     # the healer peels the spike
+        used = set(sheet.edge_df["srce"]) | set(sheet.edge_df["trgt"])
+        assert v not in used and v in sheet.vert_df.index    # the orphan
+        solver._refresh_active_verts()
+        with pytest.raises(KeyError):
+            solver.ode_func(0.0, solver.current_pos)
+
+        assert solver._drop_orphan_vertices() == 1
+        solver._refresh_active_verts()
+        assert len(sheet.vert_df) == len(set(sheet.edge_df["srce"]) | set(sheet.edge_df["trgt"]))
+        np.testing.assert_array_equal(sheet.vert_df.index.to_numpy(), np.arange(sheet.Nv))
+        dot_r = solver.ode_func(0.0, solver.current_pos)
+        assert dot_r.size == 2 * len(sheet.active_verts) and np.isfinite(dot_r).all()
+        np.testing.assert_allclose(sheet.face_df["area"].to_numpy(), area_before)
+
+    def test_the_orphan_cleanup_is_a_no_op_on_a_clean_sheet(self):
+        """Runs that never orphan a vertex must stay bit-identical."""
+        sheet, solver = self._solver_on_small_sheet("p2x2_clean")
+        before = [df.copy() for df in (sheet.vert_df, sheet.edge_df, sheet.face_df)]
+        assert solver._drop_orphan_vertices() == 0
+        for a, b in zip(before, (sheet.vert_df, sheet.edge_df, sheet.face_df)):
+            pd.testing.assert_frame_equal(a, b)
+
 
 # --------------------------------------------------------------------------- #
 # Layer 8 — non-periodic regression                                           #
@@ -9306,6 +9389,23 @@ class TestT0FollowsTheSI:
         rows = pf.t0_check({"P0": ["r"]}, {"pD": 0.5}, loader=lambda n: h)
         assert rows[0]["t0_unrestricted"] == 50.0
         assert rows[0]["t0"] <= 20.0 and rows[0]["consistent"] is False
+
+    def test_the_check_reads_only_the_runs_the_score_reads(self, monkeypatch):
+        """The pT = 0 pass's --t0-check died on P0 array 7's crashed runs
+        (no frame where the window fits); it must read what ``score`` reads:
+        the first len(repeats) runs that reached t_end, replacements included."""
+        import pt_fit_v3 as pf
+        mech = {"alphaHC": 6.25, "R_gamma": 5.0, "gammaTilde": 0.002}
+        li = {"pS": 0.35, "pR": 0.55, "pD": 0.47}
+        crashed = {pf.run_name("P0", pf.initial_morphology_name(1, "P0"),
+                               pf.mechanics_for_run(mech), li, 0.0, r) for r in (1, 3)}
+        monkeypatch.setattr(pf, "run_finished", lambda name, t_end: name not in crashed)
+        by_stage = pf.t0_check_runs(["P0"], [0.0], {"P0": mech}, li, [0, 1], [1, 2, 3], 52)
+        names = by_stage["P0"]
+        assert len(names) == 6 and not crashed & set(names)
+        expect = [pf.run_name("P0", pf.initial_morphology_name(1, "P0"),
+                              pf.mechanics_for_run(mech), li, 0.0, r) for r in (2, 4, 5)]
+        assert names[3:] == expect                    # replacements 4 and 5 stand in
 
 
 class TestResumeOnlyWhereTheTrajectoryContinues:
