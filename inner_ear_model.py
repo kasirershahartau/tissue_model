@@ -92,6 +92,33 @@ class ContractilityPerimeterElasticity(PerimeterElasticity):
         return grad_srce, grad_trgt
 
 
+#: Effectors whose energy depends on a face's PERIMETER, and so contribute to
+#: the tension dE/dl. Module-level, not class attributes, because
+#: ``get_edge_stress`` can be borrowed by light-weight shims that wrap a bare
+#: sheet and have no InnerEarModel class behind them.
+TENSION_PERIMETER_EFFECTORS = (ContractilityPerimeterElasticity, FaceContractility)
+
+#: Effectors that may be in the set and contribute NOTHING to dE/dl. A face's
+#: area is not a function of its edge lengths at fixed vertex positions: it
+#: enters the force balance as a pressure NORMAL to the interface, not as a
+#: tension along it.
+TENSION_NEUTRAL_EFFECTORS = (FaceAreaElasticity,)
+
+
+def effector_is_active(sheet, effector):
+    """Whether ``effector`` can contribute anything on this sheet: its
+    per-element magnitude column exists and is not identically zero. An
+    effector that is present but switched off (kappa = 0 bending, say) changes
+    no energy and so no tension."""
+    column = getattr(effector, "magnitude", None)
+    if column is None:
+        return True                           # unknown shape: assume it counts
+    for df in (sheet.face_df, sheet.edge_df, sheet.vert_df):
+        if column in df.columns:
+            return bool(np.any(np.abs(df[column].to_numpy(dtype=float)) > 0))
+    return True                               # not set up: assume it counts
+
+
 class BoundaryBending(AbstractEffector):
     """Uniform BENDING (curvature) energy along cell boundaries::
 
@@ -582,39 +609,95 @@ class InnerEarModel:
             return 0
 
     def get_edge_stress(self, relevant_effectors):
-        edge_data = self.sheet.edge_df[["ux", "uy", "opposite"]].copy()
-        stress_model = model_factory(relevant_effectors)
-        grads = stress_model.compute_gradient(self.sheet, components=True)
-        norm_factor = self.sheet.specs["settings"].get("nrj_norm_factor", 1)
-        srce_grads = [g[0] for g in grads if g[0].shape[0] == self.sheet.Ne]
-        if srce_grads:
-            edge_data["srce_gx"] = np.array([grad.gx.values for grad in srce_grads]).sum(axis=0)
-            edge_data["srce_gy"] = np.array([grad.gy.values for grad in srce_grads]).sum(axis=0)
-        trgt_grads = [
-            g[1] for g in grads if (g[1] is not None) and (g[1].shape[0] == self.sheet.Ne)
-        ]
-        if trgt_grads:
-            edge_data["trgt_gx"] = np.array([grad.gx.values for grad in trgt_grads]).sum(axis=0)
-            edge_data["trgt_gy"] = np.array([grad.gy.values for grad in trgt_grads]).sum(axis=0)
-        vert_grads = [g[0] for g in grads if g[0].shape[0] == self.sheet.Nv]
-        if vert_grads:
-            raise NotImplementedError
-        edge_data["stress"] = edge_data.eval("((trgt_gx - srce_gx) * ux + (trgt_gy - srce_gy) * uy)/ %s" % str(norm_factor))
-        # Couple each edge to its OPPOSITE (the shared junction carries both):
-        # stress[e] = base[e] + base[opposite(e)]. Snapshot the base stress first
-        # so BOTH terms use pre-coupling values, and map opposite LABELS to array
-        # positions (get_indexer) so it is correct even for a non-contiguous index.
-        base_stress = edge_data["stress"].to_numpy().copy()
-        opp = edge_data["opposite"].to_numpy()
-        # >= 0, not > 0: edge label 0 is a perfectly good opposite. Testing > 0
-        # left whichever edge is paired with edge 0 uncoupled while edge 0 itself
-        # was coupled, so the shared junction carried different stress on its two
-        # sides. -1 is the only "no opposite" sentinel.
+        """Tension on each cell-cell interface: the derivative of the energy
+        with respect to that interface's LENGTH.
+
+        For our energy, E = sum_c [ K_c/2 (A_c - A0_c)^2 + Gamma_c/2 P_c^2 ],
+        the interface between cells n and m carries
+
+            T = dE/dl = Gamma_n * P_n + Gamma_m * P_m
+
+        and that is what this returns (divided by ``nrj_norm_factor``, the
+        convention the rest of the energy is expressed in; ``compute_gradient``
+        with ``components=True`` does NOT apply it). Both half-edges of a
+        junction get the same value, because they are one physical interface
+        carrying one tension. A half-edge with no opposite carries its own
+        cell's term alone.
+
+        THIS REPLACES a projection of the vertex forces,
+
+            ((trgt_g - srce_g) . u) / nrj_norm_factor,
+
+        summed with the opposite half-edge. That is not dE/dl: the net gradient
+        at a vertex collects every term acting there -- the area/pressure
+        contribution and the pull of the OTHER edges meeting at that vertex --
+        so projecting it onto one edge's direction mixes in forces that are not
+        that interface's tension. The two agree only in the special case of a
+        straight, isolated edge. Every stress-gated result changes, because
+        the stress feeds back into differentiation through the
+        mechanosensitive gate.
+
+        Raises on any effector set the expression does not cover, rather than
+        silently returning a tension that is missing a term.
+        """
+        effectors = list(relevant_effectors)
+        perimeter_terms = [e for e in effectors
+                           if e in TENSION_PERIMETER_EFFECTORS]
+        unknown = [e for e in effectors
+                   if e not in TENSION_PERIMETER_EFFECTORS
+                   and e not in TENSION_NEUTRAL_EFFECTORS]
+        # An effector WOULD add a term, but only if it is switched on. A set
+        # may carry BoundaryBending with kappa = 0, where it is an exact no-op, so refusing it by class alone would reject a
+        # set this expression handles perfectly. Refuse exactly the cases where
+        # the answer would be wrong: a non-zero magnitude.
+        active = [e for e in unknown if effector_is_active(self.sheet, e)]
+        if active:
+            raise NotImplementedError(
+                "get_edge_stress computes dE/dl for perimeter contractility "
+                "(+ area elasticity, which contributes nothing to it) only; "
+                "it has no term for %s, and %s switched on (non-zero "
+                "magnitude). Add the missing derivative before using these "
+                "effectors for stress."
+                % (", ".join(sorted(e.__name__ for e in active)),
+                   "it is" if len(active) == 1 else "they are"))
+        if not perimeter_terms:
+            raise ValueError(
+                "get_edge_stress needs a perimeter-contractility effector "
+                "(%s); with none the tension is identically zero."
+                % " or ".join(e.__name__ for e in TENSION_PERIMETER_EFFECTORS))
+
+        face_df = self.sheet.face_df
+        # The expression assumes P0 = 0, i.e. ContractilityPerimeterElasticity
+        # reduced to FaceContractility. With a target perimeter the derivative
+        # is Gamma*(P - P0), so refuse rather than return the wrong number.
+        if "prefered_perimeter" in face_df.columns:
+            p0 = face_df["prefered_perimeter"].to_numpy()
+            if np.any(np.abs(p0) > 1e-12):
+                raise NotImplementedError(
+                    "get_edge_stress assumes a zero target perimeter (P0 = 0), "
+                    "but %d face(s) have prefered_perimeter != 0 (max %.4g). "
+                    "The tension is then Gamma*(P - P0) per cell."
+                    % (int(np.count_nonzero(np.abs(p0) > 1e-12)), np.abs(p0).max()))
+
+        # Gamma_c * P_c per face, upcast to each of that face's half-edges.
+        # is_alive mirrors the effector's own "contractility * is_alive".
+        gamma_perimeter = (face_df["contractility"]
+                           * face_df["is_alive"]
+                           * face_df["perimeter"])
+        own = self.sheet.upcast_face(gamma_perimeter).to_numpy(dtype=float)
+
+        edge_df = self.sheet.edge_df
+        opp = edge_df["opposite"].to_numpy()
+        # >= 0, not > 0: edge label 0 is a perfectly good opposite, and -1 is
+        # the only "no opposite" sentinel. Map opposite LABELS to array
+        # positions (get_indexer) so this is correct for a non-contiguous index.
         has = opp >= 0
-        new_stress = base_stress.copy()
-        new_stress[has] = base_stress[has] + base_stress[edge_data.index.get_indexer(opp[has])]
-        edge_data["stress"] = new_stress
-        return edge_data.stress
+        tension = own.copy()
+        tension[has] += own[edge_df.index.get_indexer(opp[has])]
+
+        norm_factor = self.sheet.specs["settings"].get("nrj_norm_factor", 1)
+        return pd.Series(tension / norm_factor, index=edge_df.index,
+                         name="stress")
 
     def get_face_stress(self, relevant_effectors):
         edge_stress = self.get_edge_stress(relevant_effectors)

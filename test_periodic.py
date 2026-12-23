@@ -5752,3 +5752,166 @@ class TestFindNonBoundaryCells:
         kept = list(find_non_boundary_cells(sheet))
         assert 7 in kept, "face 7 excluded by an edge/face label collision"
         assert 0 not in kept and 6 not in kept    # boundary face and its neighbour
+
+
+class TestEdgeTensionIsTheEnergyDerivative:
+    """``get_edge_stress`` must return dE/dl of the interface, not a
+    projection of the vertex forces.
+
+    The energy depends on edge lengths ONLY through the face perimeters
+    (the area term is not a function of edge length at fixed vertex
+    positions), so for E = sum_c [K/2 (A_c-A0_c)^2 + Gamma_c/2 P_c^2]
+
+        dE/dl_e = Gamma_n P_n + Gamma_m P_m
+
+    over the one or two faces containing e. These tests differentiate that
+    energy NUMERICALLY, in edge-length space, and compare.
+    """
+
+    @staticmethod
+    def _build():
+        np.random.seed(0)
+        sheet = VirtualSheet.planar_virtual_sheet_2d(
+            "p4x4", nx=4, ny=4, distx=1.0, disty=1.0,
+            maximal_bond_length=10.0, minimal_bond_length=0.05,
+            periodic=True, draw_debug=False,
+        )
+        from inner_ear_model import InnerEarModel
+        inner = InnerEarModel(
+            sheet,
+            tension={('HC', 'HC'): 0.05, ('HC', 'SC'): 0.05, ('SC', 'SC'): 0.05},
+            repulsion={'HC': 0., 'SC': 0.},
+            repulsion_distance={'HC': 0., 'SC': 0.},
+            preferred_area={'HC': 0.5, 'SC': 0.5},
+            contractility={'HC': 0.1, 'SC': 0.1},
+            elasticity={'HC': 1., 'SC': 1.},
+        )
+        # Make the cells mechanically DIFFERENT, so a formula that used one
+        # cell's contractility for both sides of a junction would be caught.
+        rng = np.random.default_rng(3)
+        n = inner.sheet.face_df.shape[0]
+        inner.sheet.face_df["contractility"] = rng.uniform(0.05, 0.4, n)
+        inner.sheet.geom.update_all(inner.sheet)
+        return inner
+
+    @staticmethod
+    def _energy_from_edge_lengths(sheet, lengths):
+        """The contractility energy as a function of the edge-length vector:
+        sum_c Gamma_c/2 (sum_{e in c} l_e)^2. The area term is independent of
+        l and so drops out of the derivative."""
+        face = sheet.edge_df["face"].to_numpy()
+        perim = np.bincount(sheet.face_df.index.get_indexer(face),
+                            weights=lengths,
+                            minlength=sheet.face_df.shape[0])
+        gamma = (sheet.face_df["contractility"]
+                 * sheet.face_df["is_alive"]).to_numpy(dtype=float)
+        return float(np.sum(0.5 * gamma * perim ** 2))
+
+    def test_matches_numerical_dE_dl(self):
+        from inner_ear_model import ContractilityPerimeterElasticity
+        from tyssue.dynamics.effectors import FaceAreaElasticity
+        inner = self._build()
+        sheet = inner.sheet
+        tension = inner.get_edge_stress(
+            [ContractilityPerimeterElasticity, FaceAreaElasticity]).to_numpy()
+
+        lengths = sheet.edge_df["length"].to_numpy(dtype=float).copy()
+        eps = 1e-6
+        # a spread of edges, including ones on the periodic seam
+        probes = np.linspace(0, len(lengths) - 1, 25).astype(int)
+        for e in probes:
+            plus = lengths.copy(); plus[e] += eps
+            minus = lengths.copy(); minus[e] -= eps
+            numeric = ((self._energy_from_edge_lengths(sheet, plus)
+                        - self._energy_from_edge_lengths(sheet, minus))
+                       / (2 * eps))
+            # The numerical derivative moves ONE half-edge, so it picks up only
+            # that half-edge's face; the physical junction carries both, which
+            # is what get_edge_stress returns. Add the opposite's own term.
+            opp = int(sheet.edge_df["opposite"].to_numpy()[e])
+            if opp >= 0:
+                o = sheet.edge_df.index.get_indexer([opp])[0]
+                plus = lengths.copy(); plus[o] += eps
+                minus = lengths.copy(); minus[o] -= eps
+                numeric += ((self._energy_from_edge_lengths(sheet, plus)
+                             - self._energy_from_edge_lengths(sheet, minus))
+                            / (2 * eps))
+            assert abs(tension[e] - numeric) < 1e-6 * max(1.0, abs(numeric)), (
+                "edge %d: get_edge_stress gave %.8g, numerical dE/dl is %.8g"
+                % (e, tension[e], numeric))
+
+    def test_equals_gamma_n_Pn_plus_gamma_m_Pm(self):
+        from inner_ear_model import ContractilityPerimeterElasticity
+        inner = self._build()
+        sheet = inner.sheet
+        tension = inner.get_edge_stress([ContractilityPerimeterElasticity]).to_numpy()
+
+        gamma_p = (sheet.face_df["contractility"] * sheet.face_df["is_alive"]
+                   * sheet.face_df["perimeter"])
+        own = sheet.upcast_face(gamma_p).to_numpy(dtype=float)
+        opp = sheet.edge_df["opposite"].to_numpy()
+        expected = own.copy()
+        has = opp >= 0
+        expected[has] += own[sheet.edge_df.index.get_indexer(opp[has])]
+        assert np.allclose(tension, expected)
+
+    def test_both_half_edges_of_a_junction_carry_the_same_tension(self):
+        from inner_ear_model import ContractilityPerimeterElasticity
+        inner = self._build()
+        sheet = inner.sheet
+        tension = inner.get_edge_stress([ContractilityPerimeterElasticity]).to_numpy()
+        opp = sheet.edge_df["opposite"].to_numpy()
+        has = np.where(opp >= 0)[0]
+        mirror = sheet.edge_df.index.get_indexer(opp[has])
+        assert np.allclose(tension[has], tension[mirror]), (
+            "a junction carries one tension; its two half-edges disagree")
+
+    def test_area_elasticity_does_not_change_the_tension(self):
+        from inner_ear_model import ContractilityPerimeterElasticity
+        from tyssue.dynamics.effectors import FaceAreaElasticity
+        inner = self._build()
+        without = inner.get_edge_stress([ContractilityPerimeterElasticity])
+        with_area = inner.get_edge_stress(
+            [ContractilityPerimeterElasticity, FaceAreaElasticity])
+        assert np.allclose(without.to_numpy(), with_area.to_numpy()), (
+            "the area term is not a function of edge length; it must not "
+            "enter dE/dl")
+
+    def test_switched_on_unsupported_effector_raises(self):
+        from inner_ear_model import ContractilityPerimeterElasticity, BoundaryBending
+        from tyssue.dynamics.effectors import LineTension
+        inner = self._build()
+        inner.sheet.face_df["bending"] = 0.3
+        inner.sheet.edge_df["line_tension"] = 0.2
+        for extra in (LineTension, BoundaryBending):
+            with pytest.raises(NotImplementedError) as exc:
+                inner.get_edge_stress([ContractilityPerimeterElasticity, extra])
+            assert extra.__name__ in str(exc.value)
+
+    def test_switched_off_unsupported_effector_is_allowed(self):
+        """kappa = 0 bending is an exact no-op, and an effector set may carry
+        it. Refusing it by class alone would reject a set this
+        expression handles exactly."""
+        from inner_ear_model import ContractilityPerimeterElasticity, BoundaryBending
+        inner = self._build()
+        inner.sheet.face_df["bending"] = 0.0
+        plain = inner.get_edge_stress([ContractilityPerimeterElasticity])
+        with_bending = inner.get_edge_stress(
+            [ContractilityPerimeterElasticity, BoundaryBending])
+        assert np.allclose(plain.to_numpy(), with_bending.to_numpy())
+
+    def test_no_contractility_effector_raises(self):
+        from tyssue.dynamics.effectors import FaceAreaElasticity
+        inner = self._build()
+        with pytest.raises(ValueError):
+            inner.get_edge_stress([FaceAreaElasticity])
+
+    def test_non_zero_target_perimeter_raises(self):
+        from inner_ear_model import ContractilityPerimeterElasticity
+        inner = self._build()
+        inner.sheet.face_df["prefered_perimeter"] = 0.0
+        inner.sheet.face_df.loc[inner.sheet.face_df.index[2],
+                                "prefered_perimeter"] = 0.7
+        with pytest.raises(NotImplementedError) as exc:
+            inner.get_edge_stress([ContractilityPerimeterElasticity])
+        assert "P0" in str(exc.value)
