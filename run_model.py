@@ -29,6 +29,14 @@ import hashlib
 import logging
 import os, shutil, sys
 from tyssue import HistoryHdf5
+# Force the non-interactive backend BEFORE pyplot is imported. Under the
+# default ``qtagg`` every figure gets a FigureManagerQT whose Qt ownership,
+# together with matplotlib's strong-reference callbacks, keeps the whole figure
+# reachable after ``plt.close()``: each holds a LineCollection of one Path per
+# sheet edge, so a run that draws ~100 frames leaked ~1.3 GB, independent of
+# t_end. Pair with the clf()+close() in run() and history_io.create_gif_safe.
+import matplotlib
+matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from virtual_sheet import VirtualSheet
 from inner_ear_model import InnerEarModel, ContractilityPerimeterElasticity, BoundaryBending
@@ -839,7 +847,13 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         draw_func = inner.get_draw_sheet_method(number_faces=True, number_edges=False, number_vertices=False,
                                                 color_by="atoh")
         fig1, ax1 = draw_func(inner.sheet)
-        plt.savefig(os.path.join(name, "initial.png"))
+        fig1.savefig(os.path.join(name, "initial.png"))
+        # CLEAR it, then close it: ``plt.close`` only unregisters a figure from
+        # pyplot's manager, and these figures stay reachable through something
+        # else, so without ``clf()`` every sheet draw kept its ~one Path per
+        # edge alive for the life of the process.
+        fig1.clf()
+        plt.close(fig1)
         # Pass the archive path so HistoryHdf5 writes each snapshot on the
         # fly; the partial file can be opened in another process while the
         # simulation is still running (useful for diagnosing hangs).
@@ -876,7 +890,9 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         # utility for ad-hoc exports — nothing in the standard
         # run pipeline calls it any more.
         fig2, ax2 = draw_func(inner.sheet)
-        plt.savefig(os.path.join(name, "finale.png"))
+        fig2.savefig(os.path.join(name, "finale.png"))
+        fig2.clf()               # see the note on fig1 above
+        plt.close(fig2)
         inner.save_sheet_labels_to_numpy(inner.sheet, path=os.path.join(name, "labels.npy"))
         inner.save_contact_matrix_to_numpy(inner.sheet, path=os.path.join(name, "contact_matrix.npy"))
         inner.save_face_data_to_df(inner.sheet, path=os.path.join(name, "cell_info.pkl"))

@@ -151,6 +151,10 @@ def create_gif_safe(history, output, num_frames=None, interval=None,
             annotate_time(ax, t)
             path = os.path.join(graph_dir, "movie_%04d.png" % i)
             fig.savefig(path)
+            # clf() before close(): closing only unregisters the figure from
+            # pyplot's manager; without clearing it each frame's LineCollection
+            # (one Path per sheet edge) survives for the life of the process.
+            fig.clf()
             plt.close(fig)
             frames.append(path)
 
