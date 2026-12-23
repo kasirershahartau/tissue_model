@@ -5915,3 +5915,60 @@ class TestEdgeTensionIsTheEnergyDerivative:
         with pytest.raises(NotImplementedError) as exc:
             inner.get_edge_stress([ContractilityPerimeterElasticity])
         assert "P0" in str(exc.value)
+
+
+class TestResumeKeepsItsFrameAndPerCellState:
+    """A resume must start from the frame it loads and keep the per-cell state
+    ``InnerEarModel.__init__`` resets to the by-type defaults."""
+
+    def test_resume_snaps_to_an_actual_recorded_stamp(self, tmp_path):
+        """The loader snaps the requested time to the nearest frame; the solver
+        clock and the truncation have to name that same frame."""
+        import run_model
+        d = tmp_path / "run"
+        d.mkdir()
+        sheet = _build_sheet_with_virtuals(4, 4)
+        sheet.get_opposite()
+        TestForkFromSnapshot._write_minimal_history(
+            str(d / "history.hf5"), sheet, [0.01, 0.11, 0.21])
+        assert run_model._nearest_archive_time(str(d), 0.1) \
+            == pytest.approx(0.11)
+        assert run_model._nearest_archive_time(str(d), 0.0) \
+            == pytest.approx(0.01)
+        assert run_model._nearest_archive_time(str(tmp_path / "nope"), 1.0) \
+            is None
+
+    def test_derived_per_cell_columns_are_restored(self):
+        """``InnerEarModel.__init__`` resets every spec-backed column to the
+        by-type default. The ones the model DERIVES per cell (atoh
+        interpolation, the random_forces draws, ``type``) are state, and the
+        solver evaluates the forces BEFORE the first differentiation step that
+        would recompute them."""
+        import run_model
+        sheet = _build_sheet_with_virtuals(4, 4)
+        sheet.get_opposite()
+
+        class _Inner:
+            face_params = {"prefered_area": None, "contractility": None}
+            edge_params = {"line_tension": None}
+
+            def __init__(self, s):
+                self.sheet = s
+
+        saved = {"face": sheet.face_df.copy(), "edge": sheet.edge_df.copy()}
+        saved["face"]["prefered_area"] = np.linspace(0.3, 0.9, sheet.Nf)
+        saved["face"]["contractility"] = 0.07
+        saved["face"]["type"] = 1
+        saved["edge"]["line_tension"] = 0.5
+        sheet.face_df["prefered_area"] = 1.0        # the by-type default
+        sheet.face_df["contractility"] = 0.0
+        sheet.face_df["type"] = 0
+        sheet.edge_df["line_tension"] = 0.0
+
+        run_model._restore_derived_columns(_Inner(sheet), saved)
+        np.testing.assert_allclose(sheet.face_df["prefered_area"].to_numpy(),
+                                   np.linspace(0.3, 0.9, sheet.Nf))
+        np.testing.assert_allclose(sheet.face_df["contractility"].to_numpy(), 0.07)
+        assert (sheet.face_df["type"] == 1).all()
+        assert sheet.face_df["type"].dtype == np.dtype("int64")
+        np.testing.assert_allclose(sheet.edge_df["line_tension"].to_numpy(), 0.5)
