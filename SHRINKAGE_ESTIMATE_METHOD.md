@@ -20,7 +20,7 @@ the residual tension the tissue was under while intact.
 The simulated tissue is periodic, so the box pins the mean cell area and the
 tissue *cannot* relax. What follows estimates what it *would* do if released.
 
-**Experimental value** (`Raw Data/circular_ablation_raw_data(figure 3 +S4).xlsx`,
+**Experimental value** (`Raw Data/circular_ablation_raw_data(figure 3 +E4).xlsx`,
 sheet `Overall data`, column `Final radius (um)`, 28 ablations):
 
 | stage | n | final radius | linear shrinkage |

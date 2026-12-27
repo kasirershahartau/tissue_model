@@ -61,12 +61,21 @@ from run_model import load_sheet_from_file
 from ablate_single_hc import BOX
 from plot_initial_array_neighbors import (STAGES, SUFFIX, ARRAYS, EXPERIMENTS,
                                           experimental_mean_neighbours)
-from plot_array_selection_score import BUCKETS, bucket_shares
 from plot_neighbor_pairs import (STYLE, STYLE_LABEL, POINT_COLOUR, POINT_SIZE,
                                  STAT_COLOUR, _mean_sem)
 
+# neighbour counts outside this range are clipped into the end buckets; the
+# original selection used the same ceiling of 9
+BUCKETS = (3, 4, 5, 6, 7, 8, 9)
+
 BAR_W = 0.38                    # two bars per bucket, just clear of each other
 MAX_N = BUCKETS[-1]             # the original selection's ceiling
+
+
+def bucket_shares(per_cell):
+    """% of cells with each neighbour count in BUCKETS (ends absorb the tails)."""
+    c = np.clip(np.asarray(per_cell, float), BUCKETS[0], BUCKETS[-1])
+    return np.array([100.0 * np.mean(c == k) for k in BUCKETS])
 
 
 def experimental_counts(stage, legacy=False):

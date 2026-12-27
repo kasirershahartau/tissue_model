@@ -104,6 +104,39 @@ class IVPSolver(EulerSolver):
                 self.eptm.vert_df["is_active"].values
             )[0]
 
+    def _drop_orphan_vertices(self):
+        """Rebuild a clean index when some vertex is no longer on any edge.
+
+        ``VirtualSheet``'s antenna-spike healer (run by ``get_opposite`` /
+        ``reset_topo``) drops a spike's two half-edges but leaves its tip
+        vertex in ``vert_df``. When that happens AFTER a handler's last
+        ``reset_index`` -- the intercalation resync calls ``reset_index``
+        and then ``get_opposite`` -- the orphan reaches the solver.
+        ``active_verts`` is positional (see ``_refresh_active_verts``) while
+        ``ode_func`` indexes the gradient by label, and a vertex with no edge
+        has no gradient row, so the force evaluation raises "[...] not in
+        index" at every dt until the dt floor kills the run.
+
+        ``reset_index`` drops disconnected vertices and renumbers; the rest
+        mirrors the intercalation resync. A no-op (one O(Ne) check) on a sheet
+        without orphans, so runs that never hit this stay bit-identical.
+        Returns the number of vertices dropped."""
+        eptm = self.eptm
+        edf = eptm.edge_df
+        n_used = np.union1d(edf["srce"].to_numpy(), edf["trgt"].to_numpy()).size
+        n_orphan = eptm.vert_df.shape[0] - n_used
+        if n_orphan <= 0:
+            return 0
+        eptm.reset_index(order=False)
+        if hasattr(eptm, "order_all_edges"):
+            eptm.order_all_edges()
+            eptm.edge_df.sort_values(["face", "order"], inplace=True)
+        eptm.get_opposite()
+        eptm.update_num_sides()
+        self.geom.update_all(eptm)
+        log.info("dropped %d orphan vertex(es) left by a topology event", n_orphan)
+        return n_orphan
+
     def _record_at(self, t, dt):
         """Write a history snapshot at simulation time ``t`` and stamp
         the dt that produced the step. The stamp is stored as a column
@@ -254,6 +287,7 @@ class IVPSolver(EulerSolver):
         self.eptm.settings["dt"] = dt
         self.eptm.settings["initial_dt"] = initial_dt
         last_differentiation_t = -dt  # only for quasi-static mode
+        self._drop_orphan_vertices()
         self._refresh_active_verts()
 
         # Which lateral-inhibition columns exist on this sheet? Only
@@ -542,6 +576,7 @@ class IVPSolver(EulerSolver):
                     self.eptm.update_after_each_time_step()
                     self.manager.execute(self.eptm)
                     self.geom.update_all(self.eptm)
+                    self._drop_orphan_vertices()
                     self._refresh_active_verts()
                     self.manager.update()
                     # Topology events (T1 / division / delamination / virtual

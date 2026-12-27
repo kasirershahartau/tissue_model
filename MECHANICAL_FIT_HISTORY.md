@@ -147,7 +147,7 @@ so the measured stress/viscosity ratio pins avg_α, and contains no γ_SC at all
 The (1 − λ²) factor is what distinguishes stress from Young's modulus: the areal
 modulus K = αA carries no such factor.
 
-From `circular_ablation_raw_data(figure 3 +S4).xlsx`, column
+From `circular_ablation_raw_data(figure 3 +E4).xlsx`, column
 "Stress over viscosity (1/min)":
 
 | | value | n |

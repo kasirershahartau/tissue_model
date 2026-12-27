@@ -23,7 +23,7 @@ os.environ.setdefault("TISSUE_RESULTS_DIR", r"D:/kasirer/model_results")
 from post_processing import load_history_file, get_time_points
 
 XL = (r"C:/Users/Kasirer/Phd/mouse_ear_project/papers/Dynamic lateral inhibition"
-      r" in the utricle/Raw Data/circular_ablation_raw_data(figure 3 +S4).xlsx")
+      r" in the utricle/Raw Data/circular_ablation_raw_data(figure 3 +E4).xlsx")
 R0 = 60.0
 RD = os.environ["TISSUE_RESULTS_DIR"]
 PAT = "fit_gSC0.25_gHC1.00_aHC1.06_ps0.00_qst0.030_bend0.020_pa0.707_p0hc3.95_p0sc4.64_*"
