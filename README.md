@@ -8,8 +8,13 @@ command that runs it.
 - **Code** (this branch, `manuscript`): Zenodo DOI `<to be added>`
 - **Model results** (simulation archives, initial arrays, fit records): Zenodo
   DOI `<to be added>`
+- **Lateral-inhibition-only model** (SI sections 2, 5, 6): a separate
+  repository, Zenodo DOI `<to be added>`
 - **Raw-data tables** (the xlsx workbooks behind the figures): submitted with
   the paper, not stored here.
+
+Licensed under the GNU General Public License v3.0 (`LICENSE`), the license of
+tyssue, which the model builds on.
 
 ---
 
@@ -37,8 +42,8 @@ conda create -n tyssue -c conda-forge python=3.10 numpy scipy pandas matplotlib 
 The hierarchical p-values (the GLMM/LMM comparisons) come from
 `statistical_analysis` in the `tissue_analyzing_tool` package of
 [tissue_image_processing](https://github.com/kasirershahartau/tissue_image_processing),
-which also needs `statsmodels` and `scikit-posthocs`. Only the scripts that print
-p-values import it.
+which also needs `statsmodels` and `scikit-posthocs`. The initial-array
+selection (§2) and the scripts that print p-values import it.
 
 ### 1.2 tyssue
 
@@ -66,7 +71,7 @@ Do not `pip install` it. Put its `src` folder on `PYTHONPATH` instead.
 | `PYTHONPATH` | this folder and `<tyssue>/src` | - |
 | `TISSUE_RESULTS_DIR` | root of every run folder (the results deposit unpacks here) | a Windows path; **set it** |
 | `EXPERIMENTAL_DATA_DIR` | the experimental measurements the model is scored against (npy, pickle, ODS) | a Windows path; **set it** |
-| `CIRCULAR_ABLATION_FILE` | `circular_ablation_raw_data(figure 3 +S4).xlsx` | `Raw Data` beside the experimental folder |
+| `CIRCULAR_ABLATION_FILE` | `circular_ablation_raw_data(figure 3 +E4).xlsx` | `Raw Data` beside the experimental folder |
 | `TISSUE_ANALYZER_PATH` | the `tissue_analyzing_tool` folder (p-values only) | a Windows path |
 | `MPLBACKEND` | set to `Agg` | - |
 | `TISSUE_BEST_PT` | redraw the figures at another pT | `0.08556` |
@@ -137,24 +142,29 @@ This writes `random_periodic_array0` ... `random_periodic_array9`.
 python -c "import post_processing as pp; pp.find_best_timepoint_for_random_arrays(indices=range(10)); pp.store_best_time_point_for_random_arrays()"
 ```
 
-This writes `random_periodic_array<i>_for_E17` and `random_periodic_array<i>_for_P0`:
-the 20 initial arrays every later step starts from. Each is checked for
-self-intersecting faces. If an array's best frame is its last one, continue
-that array with `run_model.run(..., continue_existing_run=True)` and repeat the
-selection.
+Every saved frame of each array is compared with the first frame of each E17.5
+and P0 movie. The comparison is the hierarchical (GLMM, Poisson) p-value of the
+neighbour-count distribution, from `statistical_analysis` (§1.1), and the frame
+with the highest p-value is kept for each stage. The chosen times go to
+`pval_results.txt`, and each array's p-value trace is saved beside it
+(`pval_vs_time.png` / `.npz`).
 
-> **The selection rule in the code has changed since the arrays were built.**
-> The SI selects the frame with the highest GLMM (Poisson) p-value.
-> `find_best_timepoint_according_to_n_neighbors` now minimises a χ² over binned
-> neighbour counts instead. The published arrays (Supplementary Table 2) were
-> selected with the p-value rule, and they cannot be rebuilt exactly anyway
-> (§1.5). **Use the 20 arrays in the results deposit.**
+The second command writes `random_periodic_array<i>_for_E17` and
+`random_periodic_array<i>_for_P0`: the 20 initial arrays every later step
+starts from. Each is checked for self-intersecting faces. If an array's best
+frame is its last one, continue that array 5 more time units with
+`run_model.run(..., continue_existing_run=True)` and repeat the selection.
+
+> New arrays come out statistically equivalent, not identical (§1.5), and the
+> raw random-array histories behind the published 20 were not kept. **Use the
+> 20 arrays in the results deposit** to reproduce the paper (Supplementary
+> Table 2).
 
 **Figures**
 
 | figure | command |
 |---|---|
-| Supp. Fig. 2b, score against time | `python plot_array_selection_score.py --run random_periodic_array0` |
+| Supp. Fig. 2b, p-value against time | written by the selection step above: `random_periodic_array<i>/pval_vs_time.png` |
 | Supp. Fig. 2c, neighbour-count histograms | `python plot_initial_array_neighbor_hist.py` |
 | mean neighbour number against the experiment | `python plot_initial_array_neighbors.py` |
 
@@ -166,9 +176,9 @@ From here on divisions are off in every simulation.
 
 The fixed-morphology model, the Delta threshold pD (5.1), the frame matching
 (5.2), the event definitions (5.3), the averaging (5.4), Jpatterns (5.5), the
-(pS, pR) grid and Supplementary Figure 3 were run with a separate
-lateral-inhibition-only code that is **not in this repository**:
-`<repository / DOI to be added>`.
+(pS, pR) grid and Supplementary Figure 3 come from a separate
+lateral-inhibition-only code. It is **not in this repository**: it has its own
+repository and its own Zenodo record, DOI `<to be added>`.
 
 This repository takes three things from it:
 
@@ -197,37 +207,92 @@ This repository takes three things from it:
 
 ## 4. Mechanical parameters (SI section 7)
 
-Every evaluation is 10 initial arrays per stage. Each array is run twice to
-mechanical steady state, with cell types frozen (`no_differentiation`): once as
-is, and once with cells 337, 304, 65 and 114 ablated. The pooled measurements
-are scored as Jmech = χ²roundness + χ²abl-area + χ²shrinkage (Eqs. 28, 29, 32,
-38). `MECHANICAL_FIT_HISTORY.md` is the full record of the fit, step by step;
-the step numbers below are its numbers.
+### 4.1 Evaluating one parameter point
 
-| SI 7.5 step | script | output (in `$TISSUE_RESULTS_DIR`) |
-|---|---|---|
-| 2D search, R = αHC = ΓHC/ΓSC × ΓSC, E17.5 | `python grid_fit_mechanics_v2.py --stage E17.5` (5 × 5 grid, step 4) | `grid_fit_mechanics_v2_E17.5.json` |
-| αHC(P0) from the stress ratio, Eq. 39 | `python p0_from_e17_stiffness.py` (step 5) | `p0_from_e17_stiffness.json` |
-| 1D search over ΓHC/ΓSC ∈ {1.1 ... 1.94} | `python p0_rgamma_scan.py` (step 5c) | `p0_rgamma_scan.json` |
-| ΓSC search on the A0 = π/4 boundary | `python p0_boundary_scan.py` (step 5d) | `p0_boundary_scan.json` |
-| ΓSC search with A0 iterated to convergence (Eq. 33), P0 | `python selfconsistent_scan.py --stage P0 --gamma-sc 0.0075 0.009 0.0105 0.0125 0.0145` (step 5e) | `p0_selfconsistent_scan.json` |
-| the same, E17.5 | `python selfconsistent_scan.py --stage E17.5 --gamma-sc 0.009 0.0105 0.0125 0.0145 0.0175` (step 6) | `e17_selfconsistent_scan.json` |
+Following the steps listed in SI 7.5:
+
+1. Start from each initial array's best LI-only steady state, with that array's
+   own threshold pD setting each cell's α and Γ (Eqs. 16-17). These are the
+   levels stored in §3, step 2.
+2. Set the initial A0 from Eq. 34.
+3. Run the mechanics alone (cell types frozen, `no_differentiation`) to steady
+   state.
+4. Measure χ²roundness and χ²shrinkage (Eqs. 28, 32).
+5. Update A0 from Eq. 33 and run again until A0 converges (2-4 iterations).
+6. Ablate cells 337, 304, 65 and 114, run to steady state again, and measure
+   χ²abl-area (Eq. 29).
+
+An evaluation runs on all 10 arrays of the stage, and the measurements are pooled
+into Jmech (Eq. 38). `mechanics_eval.py` runs one array; the A0 iteration in
+step 5 is in `selfconsistent_scan.py`. The grid and 1D scans in §4.2 keep A0 at
+its Eq. 34 value.
+
+### 4.2 The search, in the order of SI 7.5
+
+All outputs land in `$TISSUE_RESULTS_DIR`. Every script resumes from its JSON
+if interrupted.
+
+**E17.5**
+
+1. **2D search** under RHC:SC = αHC = ΓHC/ΓSC, over RHC:SC ∈ {1.25, 1.75, 2.5,
+   3.5, 5.0} × ΓSC ∈ {0.002, 0.006, 0.010, 0.014, 0.0175}. Best: RHC:SC = 3.5,
+   ΓSC = 0.0175.
+
+   ```bash
+   python grid_fit_mechanics_v2.py --stage E17.5        # grid_fit_mechanics_v2_E17.5.json
+   ```
+2. **1D search over ΓHC/ΓSC** at αHC = 3.5, ΓSC = 0.0175, over {1.1, 1.25,
+   1.4, 1.55, 1.757, 1.85, 1.94}.
+
+   ```bash
+   <command to be added>
+   ```
+3. **ΓSC search with ΓHC at its upper bound** (the largest ΓHC giving A0 < π/4
+   by Eq. 34), over ΓSC ∈ {0.009, 0.0105, 0.0125, 0.0145, 0.0175}. Best:
+   αHC = 3.5, ΓSC = 0.0105, ΓHC/ΓSC = 6.746, A0 = 0.74181.
+
+   ```bash
+   python selfconsistent_scan.py --stage E17.5          # e17_selfconsistent_scan.json
+   ```
+
+**P0**
+
+4. **αHC from the stress ratio** (Eq. 39): αHC(P0) = 1.757. The script also
+   runs P0 at αHC = ΓHC/ΓSC = 1.757, ΓSC = 0.0175, the point the 1D search
+   below is anchored on.
+
+   ```bash
+   python p0_from_e17_stiffness.py                      # p0_from_e17_stiffness.json
+   ```
+5. **1D search over ΓHC/ΓSC** at αHC = 1.757, ΓSC = 0.0175, over {1.1, 1.25,
+   1.4, 1.55, 1.757, 1.85, 1.94}:
+
+   ```bash
+   python p0_rgamma_scan.py                             # p0_rgamma_scan.json
+   ```
+6. **ΓSC search with ΓHC at its upper bound**, over ΓSC ∈ {0.0075, 0.009,
+   0.0105, 0.0125, 0.0145}. Best: αHC = 1.757, ΓSC = 0.0105, ΓHC/ΓSC = 3.851,
+   A0 = 0.7585.
+
+   ```bash
+   python p0_boundary_scan.py                           # A0 held at pi/4: p0_boundary_scan.json
+   python selfconsistent_scan.py --stage P0             # A0 iterated:     p0_selfconsistent_scan.json
+   ```
+
+   Steps 4-6 read the JSONs of the steps before them (step 1, then step 4), so
+   run them in this order.
 
 The two `*_selfconsistent_scan.json` files are what every later step reads its
-mechanics from (`run_fitted_full_model.best_point`). The chosen points are:
+mechanics from (`run_fitted_full_model.best_point`):
 
-| | αHC | ΓSC | ΓHC/ΓSC | A0 |
-|---|---|---|---|---|
-| E17.5 | 3.5 | 0.0105 | 6.746125 | 0.741812 |
-| P0 | 1.757 | 0.0105 | 3.850522 | 0.758542 |
+| | αHC | ΓSC | ΓHC/ΓSC | ΓHC | A0 |
+|---|---|---|---|---|---|
+| E17.5 | 3.5 | 0.0105 | 6.746125 | 0.070834 | 0.741812 |
+| P0 | 1.757 | 0.0105 | 3.850522 | 0.040430 | 0.758542 |
 
-The whole fit took about 36 hours on a 32-core VM (the scripts default to
-`--workers 30`).
-
-> `p0_rgamma_scan.py` runs this search at P0 (αHC = 1.757), and E17.5 takes its
-> ΓSC from the self-consistent scan. SI 7.5 describes the 1D search at E17.5
-> (αHC = 3.5, ΓSC = 0.0175). `MECHANICAL_FIT_HISTORY.md` records the order the
-> fit actually ran in.
+The scripts default to `--workers 30`. The whole fit took about 36 hours on a
+32-core VM. `MECHANICAL_FIT_HISTORY.md` records the steps with their dates and
+intermediate results.
 
 **Tables and figures**
 
