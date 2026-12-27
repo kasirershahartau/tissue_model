@@ -29,6 +29,14 @@ import hashlib
 import logging
 import os, shutil, sys
 from tyssue import HistoryHdf5
+# Force the non-interactive backend BEFORE pyplot is imported. Under the
+# default ``qtagg`` every figure gets a FigureManagerQT whose Qt ownership,
+# together with matplotlib's strong-reference callbacks, keeps the whole figure
+# reachable after ``plt.close()``: each holds a LineCollection of one Path per
+# sheet edge, so a run that draws ~100 frames leaked ~1.3 GB, independent of
+# t_end. Pair with the clf()+close() in run() and history_io.create_gif_safe.
+import matplotlib
+matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from virtual_sheet import VirtualSheet
 from inner_ear_model import InnerEarModel, ContractilityPerimeterElasticity, BoundaryBending
@@ -354,14 +362,44 @@ def _short_run_folder_name(initial_sheet_name, gammaSC, gammaHC_ratio,
     return name
 
 
-# The per-cell columns InnerEarModel.set_random_parameters draws, i.e. the
-# state a ``random_forces`` run carries that its parameters cannot rebuild.
-# A resume restores these from the archive; see where they are captured in run().
-# ``area_elasticity`` joined the list when set_random_parameters started drawing
-# alpha as well; leaving it out would let a resume silently fall back to the
-# uniform per-type stiffness while A0 and gamma stayed randomised.
-_RANDOMISED_FACE_COLUMNS = ("prefered_area", "prefered_vol", "contractility",
-                            "area_elasticity")
+# Per-cell state that is NOT a parameter, so a resume must keep the archive's
+# values rather than the by-type defaults ``update_specs(..., reset=True)``
+# writes. ``type`` is the cell's identity and ``is_alive`` marks a cell on its
+# way out; the rest come from ``inner.face_params`` / ``inner.edge_params``,
+# i.e. exactly the columns ``update_cell_type_parameters`` interpolates in atoh
+# and ``set_random_parameters`` re-draws. Taken from the model so a new
+# parameter is covered automatically.
+_RESUMED_STATE_EXTRA = {"face": ("type", "is_alive")}
+
+
+def _restore_derived_columns(inner, saved):
+    """Put the archive's per-cell derived state back after
+    ``InnerEarModel.__init__`` reset it. Returns ``(element, columns)`` pairs
+    for the log. See the note at the call site in :func:`run`."""
+    derived = {
+        "face": tuple(inner.face_params.keys()) + _RESUMED_STATE_EXTRA["face"],
+        "edge": tuple(inner.edge_params.keys()),
+    }
+    out = []
+    for element, columns in derived.items():
+        live = inner.sheet.datasets.get(element)
+        was = saved.get(element)
+        if live is None or was is None:
+            continue
+        cols = [c for c in columns if c in was.columns and c in live.columns]
+        if not cols:
+            continue
+        shared = live.index.intersection(was.index)
+        if not len(shared):
+            continue
+        for col in cols:
+            # Column at a time, preserving each one's dtype (``type`` is an
+            # integer, and a block assignment would float it -- which
+            # HistoryHdf5 rejects, having captured the dtypes already).
+            live.loc[shared, col] = was.loc[shared, col].astype(live[col].dtype)
+        out.append((element, cols))
+    return out
+
 
 # L0, the lateral-inhibition length_normalization_factor, written beside every
 # run so a fork can INHERIT it instead of re-measuring.
@@ -940,14 +978,11 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             # ``force_periodic_box`` recovers legacy archives that
             # didn't stash their periodicity (the model is always a
             # periodic nx*distx by ny*disty box).
-            sheet = load_sheet_from_file(
-                initial_sheet_name,
-                time_point=continue_from_time,
-                force_periodic_box=(nx * distx, ny * disty),
-            )
-            # If the caller didn't pin a time, pin it now to the
-            # last recorded snapshot so the truncate + solver-clock
-            # plumbing below works on the same time stamp.
+            #
+            # Pin the time to an ACTUAL stamp first: the loader snaps to the
+            # nearest frame, and the solver clock and the archive truncation
+            # have to name that same frame rather than whatever round number
+            # the caller asked for (see _nearest_archive_time).
             if continue_from_time is None:
                 _resume_hist = HistoryHdf5.from_archive(
                     os.path.join(initial_sheet_name, "history.hf5"), eptm_class=VirtualSheet,
@@ -957,6 +992,21 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
                     "continue_from_time defaulted to last snapshot t=%g",
                     continue_from_time,
                 )
+            else:
+                _snapped = _nearest_archive_time(initial_sheet_name,
+                                                 continue_from_time)
+                if _snapped is not None and _snapped != float(continue_from_time):
+                    run_log.info(
+                        "continue_from_time %g snapped to the nearest recorded "
+                        "snapshot t=%g (the frame the sheet is loaded from)",
+                        continue_from_time, _snapped,
+                    )
+                    continue_from_time = _snapped
+            sheet = load_sheet_from_file(
+                initial_sheet_name,
+                time_point=continue_from_time,
+                force_periodic_box=(nx * distx, ny * disty),
+            )
         elif os.path.isfile(os.path.join(initial_sheet_name, "history.hf5")):
             # Fork mode (when continue_from_time is set) OR the old
             # "load the last snapshot from the source archive"
@@ -1004,20 +1054,32 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         # than trusting the caller's flag.
         if continue_existing_run:
             randomize_notch_delta_levels = False
-        # ... and for the same reason a RESUME of a random-forces run must keep
-        # the archive's PER-CELL mechanical state. ``random_forces`` appends
-        # ``get_random_initializer``, which re-draws prefered_area (and
-        # prefered_vol, contractility) per cell every wait_time units; those
-        # draws are the run's state, not something the parameters can rebuild.
-        # InnerEarModel.__init__ calls ``update_specs(..., reset=True)``, which
-        # resets the whole column to the uniform by-type default, so without
-        # this the resumed tissue relaxes toward one target area, no cell ever
-        # reaches ``division_area`` again, and the run FREEZES: a 25->30 resume
-        # of random_periodic_array99 produced 533 faces at every frame and 4
-        # topology changes, against ~33 per 5 time units before it.
-        # Only for random_forces: elsewhere these columns ARE reproducible from
-        # the parameters, and restoring them would silently ignore a resume
-        # that deliberately changes them.
+        # ... and for the same reason a RESUME must keep the archive's PER-CELL
+        # mechanical state. ``InnerEarModel.__init__`` calls
+        # ``update_specs(..., reset=True)``, which resets every spec-backed
+        # column to its uniform by-type default, and the per-cell values it
+        # wipes are state, not parameters:
+        #
+        #  * ``random_forces`` re-draws prefered_area / prefered_vol /
+        #    contractility per cell every wait_time units. Those draws cannot
+        #    be rebuilt from the parameters; without them the resumed tissue
+        #    relaxes toward ONE target area, no cell reaches ``division_area``
+        #    again and the run silently FREEZES (no further divisions).
+        #  * with differentiation on, the same columns (plus ``type`` and the
+        #    edge ``line_tension``) are interpolated per cell in atoh by
+        #    ``update_cell_type_parameters``. That runs at the first LI step --
+        #    but the solver evaluates the FORCES first, so step 1 of a resume
+        #    used by-type defaults where the original run used the pattern's
+        #    values, and the resume diverged at its very first frame.
+        #
+        # So restore every column the model DERIVES per cell (``face_params`` /
+        # ``edge_params`` keys, ``type``, ``is_alive``) and nothing else: a
+        # resume that changes a real parameter still takes effect, because
+        # ``update_cell_type_parameters`` overwrites these from atoh at the
+        # first LI step anyway.
+        resumed_state = None
+        if continue_existing_run:
+            resumed_state = {el: df.copy() for el, df in sheet.datasets.items()}
         # L0 must come from the run this one descends from, not from the frame
         # it starts at. Both a resume and a fork load someone's archive, so
         # both inherit; a genuinely fresh sheet measures its own.
@@ -1040,11 +1102,6 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
             run_log.info("inherit_length_unit=False: re-measuring the length"
                          " unit on this frame rather than inheriting it")
 
-        resumed_face_state = None
-        if continue_existing_run and random_forces:
-            keep = [c for c in _RANDOMISED_FACE_COLUMNS if c in sheet.face_df.columns]
-            if keep:
-                resumed_face_state = sheet.face_df[keep].copy()
         inner = InnerEarModel(sheet, tension=tension, repulsion=repulsion, repulsion_distance=repulsion_distance,
                               repulsion_exp=repulsion_exponent, preferred_area=preferred_area,
                               preferred_area_override=preferred_area_override, contractility=contractility,
@@ -1087,17 +1144,20 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         run_log.info("l0_ratio = L0/<perimeter> = %.6g  ->  L0 = %.6g",
                      inner.l0_ratio,
                      inner.l0_ratio * inner.length_normalization_factor)
-        if resumed_face_state is not None:
-            # put the archive's draws back over what __init__ reset them to
-            shared = inner.sheet.face_df.index.intersection(resumed_face_state.index)
-            inner.sheet.face_df.loc[shared, resumed_face_state.columns] = \
-                resumed_face_state.loc[shared]
-            run_log.info("resume: restored %s for %d face(s) from the archive",
-                         ", ".join(resumed_face_state.columns), len(shared))
+        if resumed_state is not None:
+            for element, columns in _restore_derived_columns(inner, resumed_state):
+                run_log.info("resume: restored %s %s from the archive",
+                             element, ", ".join(columns))
         draw_func = inner.get_draw_sheet_method(number_faces=True, number_edges=False, number_vertices=False,
                                                 color_by="atoh")
         fig1, ax1 = draw_func(inner.sheet)
-        plt.savefig(os.path.join(name, "initial.png"))
+        fig1.savefig(os.path.join(name, "initial.png"))
+        # CLEAR it, then close it: ``plt.close`` only unregisters a figure from
+        # pyplot's manager, and these figures stay reachable through something
+        # else, so without ``clf()`` every sheet draw kept its ~one Path per
+        # edge alive for the life of the process.
+        fig1.clf()
+        plt.close(fig1)
         # Pass the archive path so HistoryHdf5 writes each snapshot on the
         # fly; the partial file can be opened in another process while the
         # simulation is still running (useful for diagnosing hangs).
@@ -1137,7 +1197,9 @@ def run(gammaSC, gammaHC_ratio, alphaHC_ratio, psigma, initial_sheet_name=None, 
         # utility for ad-hoc exports — nothing in the standard
         # run pipeline calls it any more.
         fig2, ax2 = draw_func(inner.sheet)
-        plt.savefig(os.path.join(name, "finale.png"))
+        fig2.savefig(os.path.join(name, "finale.png"))
+        fig2.clf()               # see the note on fig1 above
+        plt.close(fig2)
         inner.save_sheet_labels_to_numpy(inner.sheet, path=os.path.join(name, "labels.npy"))
         inner.save_contact_matrix_to_numpy(inner.sheet, path=os.path.join(name, "contact_matrix.npy"))
         inner.save_face_data_to_df(inner.sheet, path=os.path.join(name, "cell_info.pkl"))
@@ -1564,6 +1626,34 @@ def _latest_archive_time(results_dir):
             return None
         return float(np.max(stamps))
     except Exception:
+        return None
+
+
+def _nearest_archive_time(archive_dir, requested):
+    """The snapshot time in ``<archive_dir>/history.hf5`` CLOSEST to
+    ``requested``, or None when the archive has none.
+
+    A resume has to agree with itself about which frame it starts from.
+    ``HistoryHdf5.retrieve`` snaps a requested time to the nearest recorded
+    stamp, so the sheet comes from an existing frame -- but the solver clock
+    and the archive truncation used the REQUESTED value, which is usually a
+    round number and the stamps are not (a step lands just past each save
+    boundary, so 0.1-spaced saves sit at 3.51, 3.61, ...). Asking for 3.5 then
+    loaded the sheet of frame 3.51, started the clock at 3.50, and dropped
+    frame 3.51 as part of the abandoned tail: the continuation ran 0.01 behind
+    the original and no frame of it lined up. Snapping the request to the frame
+    that will actually be loaded removes all three mismatches at once.
+    """
+    path = os.path.join(archive_dir, "history.hf5")
+    if not os.path.isfile(path):
+        return None
+    try:
+        hist = HistoryHdf5.from_archive(path, eptm_class=VirtualSheet)
+        stamps = np.asarray(hist.time_stamps, float)
+        if stamps.size == 0:
+            return None
+        return float(stamps[np.argmin(np.abs(stamps - float(requested)))])
+    except Exception:                                          # noqa: BLE001
         return None
 
 

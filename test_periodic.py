@@ -4390,6 +4390,89 @@ class TestSolverActiveVerts:
         pos_after = solver.current_pos
         assert pos_after.size == 2 * len(sheet.vert_df)
 
+    @staticmethod
+    def _solver_on_small_sheet(name):
+        np.random.seed(0)
+        sheet = VirtualSheet.planar_virtual_sheet_2d(
+            name, nx=2, ny=2, distx=1.0, disty=1.0,
+            maximal_bond_length=0.2, minimal_bond_length=0.05,
+            periodic=True, draw_debug=False,
+        )
+        from inner_ear_model import InnerEarModel
+        InnerEarModel(
+            sheet,
+            tension={('HC', 'HC'): 0.05, ('HC', 'SC'): 0.05, ('SC', 'SC'): 0.05},
+            repulsion={'HC': 0., 'SC': 0.}, repulsion_distance={'HC': 0., 'SC': 0.},
+            preferred_area={'HC': 0.5, 'SC': 0.5},
+            contractility={'HC': 0.1, 'SC': 0.1},
+            elasticity={'HC': 1., 'SC': 1.},
+            differentiation_threshold=0.5,
+        )
+        from solvers import IVPSolver
+        from tyssue.dynamics import model_factory
+        from tyssue.dynamics.effectors import FaceContractility, FaceAreaElasticity
+        sheet.vert_df["viscosity"] = 1
+        solver = IVPSolver(
+            None, sheet, sheet.geom,
+            model_factory([FaceContractility, FaceAreaElasticity]),
+            manager=None, history=None,
+        )
+        solver._refresh_active_verts()
+        return sheet, solver
+
+    def test_a_spike_tip_left_by_the_healer_is_dropped_before_the_forces(self):
+        """A run died at the dt floor: get_opposite's antenna-spike healer
+        peeled a spike's half-edges AFTER the
+        intercalation resync's reset_index, leaving the tip vertex on no
+        edge; it has no gradient row, so ode_func raised "[...] not in index"
+        down to the dt floor. Build that spike (one vertex hanging off A,
+        shared by both faces of the edge A-B), let get_opposite peel it, and
+        check the solver's cleanup makes the forces evaluable again."""
+        sheet, solver = self._solver_on_small_sheet("p2x2_spike")
+        area_before = sheet.face_df["area"].to_numpy().copy()
+        e = sheet.edge_df
+        ab = e[(e["opposite"] >= 0)].index[0]
+        a, b = int(e.at[ab, "srce"]), int(e.at[ab, "trgt"])
+        f1 = int(e.at[ab, "face"])
+        f2 = int(e.at[int(e.at[ab, "opposite"]), "face"])
+        v = int(sheet.vert_df.index.max()) + 1
+        sheet.vert_df.loc[v] = sheet.vert_df.loc[a]
+        sheet.vert_df.loc[v, "x"] += 0.01
+        rows = []
+        for f in (f1, f2):
+            for s, t in ((a, v), (v, a)):
+                r = e.loc[ab].copy()
+                r["srce"], r["trgt"], r["face"] = s, t, f
+                rows.append(r)
+        start = int(e.index.max()) + 1
+        add = pd.DataFrame(rows, index=pd.RangeIndex(start, start + len(rows)))
+        sheet.edge_df = pd.concat([e, add])
+        sheet.edge_df.index.name = "edge"
+        assert sheet.edge_df[["srce", "trgt"]].duplicated().any()
+
+        sheet.get_opposite()                     # the healer peels the spike
+        used = set(sheet.edge_df["srce"]) | set(sheet.edge_df["trgt"])
+        assert v not in used and v in sheet.vert_df.index    # the orphan
+        solver._refresh_active_verts()
+        with pytest.raises(KeyError):
+            solver.ode_func(0.0, solver.current_pos)
+
+        assert solver._drop_orphan_vertices() == 1
+        solver._refresh_active_verts()
+        assert len(sheet.vert_df) == len(set(sheet.edge_df["srce"]) | set(sheet.edge_df["trgt"]))
+        np.testing.assert_array_equal(sheet.vert_df.index.to_numpy(), np.arange(sheet.Nv))
+        dot_r = solver.ode_func(0.0, solver.current_pos)
+        assert dot_r.size == 2 * len(sheet.active_verts) and np.isfinite(dot_r).all()
+        np.testing.assert_allclose(sheet.face_df["area"].to_numpy(), area_before)
+
+    def test_the_orphan_cleanup_is_a_no_op_on_a_clean_sheet(self):
+        """Runs that never orphan a vertex must stay bit-identical."""
+        sheet, solver = self._solver_on_small_sheet("p2x2_clean")
+        before = [df.copy() for df in (sheet.vert_df, sheet.edge_df, sheet.face_df)]
+        assert solver._drop_orphan_vertices() == 0
+        for a, b in zip(before, (sheet.vert_df, sheet.edge_df, sheet.face_df)):
+            pd.testing.assert_frame_equal(a, b)
+
 
 # --------------------------------------------------------------------------- #
 # Layer 8 — non-periodic regression                                           #
@@ -6306,3 +6389,58 @@ class TestObjectiveTermsSelectWhatIsMinimised:
         a = p.parse_args(["find-psigma", "--mechanical-params",
                           '{"E17.5":[0.01,1,0,0]}'])
         assert a.objective_terms == ["score1", "score2"]
+class TestResumeKeepsItsFrameAndPerCellState:
+    """A resume must start from the frame it loads and keep the per-cell state
+    ``InnerEarModel.__init__`` resets to the by-type defaults."""
+
+    def test_resume_snaps_to_an_actual_recorded_stamp(self, tmp_path):
+        """The loader snaps the requested time to the nearest frame; the solver
+        clock and the truncation have to name that same frame."""
+        import run_model
+        d = tmp_path / "run"
+        d.mkdir()
+        sheet = _build_sheet_with_virtuals(4, 4)
+        sheet.get_opposite()
+        TestForkFromSnapshot._write_minimal_history(
+            str(d / "history.hf5"), sheet, [0.01, 0.11, 0.21])
+        assert run_model._nearest_archive_time(str(d), 0.1) \
+            == pytest.approx(0.11)
+        assert run_model._nearest_archive_time(str(d), 0.0) \
+            == pytest.approx(0.01)
+        assert run_model._nearest_archive_time(str(tmp_path / "nope"), 1.0) \
+            is None
+
+    def test_derived_per_cell_columns_are_restored(self):
+        """``InnerEarModel.__init__`` resets every spec-backed column to the
+        by-type default. The ones the model DERIVES per cell (atoh
+        interpolation, the random_forces draws, ``type``) are state, and the
+        solver evaluates the forces BEFORE the first differentiation step that
+        would recompute them."""
+        import run_model
+        sheet = _build_sheet_with_virtuals(4, 4)
+        sheet.get_opposite()
+
+        class _Inner:
+            face_params = {"prefered_area": None, "contractility": None}
+            edge_params = {"line_tension": None}
+
+            def __init__(self, s):
+                self.sheet = s
+
+        saved = {"face": sheet.face_df.copy(), "edge": sheet.edge_df.copy()}
+        saved["face"]["prefered_area"] = np.linspace(0.3, 0.9, sheet.Nf)
+        saved["face"]["contractility"] = 0.07
+        saved["face"]["type"] = 1
+        saved["edge"]["line_tension"] = 0.5
+        sheet.face_df["prefered_area"] = 1.0        # the by-type default
+        sheet.face_df["contractility"] = 0.0
+        sheet.face_df["type"] = 0
+        sheet.edge_df["line_tension"] = 0.0
+
+        run_model._restore_derived_columns(_Inner(sheet), saved)
+        np.testing.assert_allclose(sheet.face_df["prefered_area"].to_numpy(),
+                                   np.linspace(0.3, 0.9, sheet.Nf))
+        np.testing.assert_allclose(sheet.face_df["contractility"].to_numpy(), 0.07)
+        assert (sheet.face_df["type"] == 1).all()
+        assert sheet.face_df["type"].dtype == np.dtype("int64")
+        np.testing.assert_allclose(sheet.edge_df["line_tension"].to_numpy(), 0.5)
