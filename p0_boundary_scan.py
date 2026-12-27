@@ -57,7 +57,9 @@ from grid_fit_mechanics_v2 import measured_lambda, score_point
 from p0_from_e17_stiffness import hc_fraction, e17_candidates, OUT as STEP5_OUT
 from p0_gamma_scan import load_step5, derived_r, snap_to_step5
 from p0_rgamma_scan import (build_task, gamma_over_alpha, experimental_stats,
-                            OUT as RGAMMA_OUT)
+                            OUT as _RGAMMA_OUT)
+
+RGAMMA_OUT = _RGAMMA_OUT["P0"]      # this walk reuses the P0 R_gamma scan
 
 STAGE = "P0"
 OUT = "p0_boundary_scan.json"

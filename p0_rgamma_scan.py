@@ -2,6 +2,19 @@
 
     python p0_rgamma_scan.py --dry-run
     python p0_rgamma_scan.py --workers 30           # 32-core Azure VM
+    python p0_rgamma_scan.py --stage E17.5          # the same 1D search at E17.5
+
+EITHER STAGE (``--stage``, default P0). The SI's 1D search over gammaHC/gammaSC
+at fixed alphaHC and gammaSC is run at both stages; only the defaults differ:
+
+  P0     R_alpha derived from the stress ratio (1.757), gammaSC from the best
+         E17.5 grid point, the coupled step-5 point added as a free anchor.
+         Writes p0_rgamma_scan.json.
+  E17.5  R_alpha and gammaSC both from the best E17.5 grid point (3.5, 0.0175),
+         over the SI's R_gamma list. Step 5 is a P0 record, so there is no
+         anchor and no snapping. Writes e17_rgamma_scan.json.
+
+The rest of this docstring is the P0 case it was written for.
 
 Step 5 fitted P0 badly: objective 263.9, essentially ALL of it the roundness
 term (z = -15.98). Roundness on the E17.5 grid is set almost entirely by R
@@ -73,16 +86,21 @@ from grid_fit_mechanics_v2 import measured_lambda, score_point
 from p0_from_e17_stiffness import hc_fraction, e17_candidates, OUT as STEP5_OUT
 from p0_gamma_scan import load_step5, derived_r, snap_to_step5
 
-STAGE = "P0"
-OUT = "p0_rgamma_scan.json"
+STAGES = ("E17.5", "P0")
+# P0's name is kept as-is so its finished scan still resumes.
+OUT = {"P0": "p0_rgamma_scan.json", "E17.5": "e17_rgamma_scan.json"}
 
 # Confined to (1, ceiling): R_gamma > 1 because HC must come out ROUNDER than
 # SC, and R_gamma < 1.95 because of A0 < pi/4 at gammaSC = 0.0175. Four points
 # below R_alpha = 1.757 and two squeezed above it, plus the free anchor.
 GRID_R_GAMMA = [1.1, 1.25, 1.4, 1.55, 1.85, 1.94]
 
+# E17.5 has no step-5 anchor, so its list is the SI's in full.
+GRID_R_GAMMA_BY_STAGE = {"P0": GRID_R_GAMMA,
+                         "E17.5": [1.1, 1.25, 1.4, 1.55, 1.757, 1.85, 1.94]}
 
-def build_task(initial, gamma_sc, R_gamma, R_alpha, A0):
+
+def build_task(initial, gamma_sc, R_gamma, R_alpha, A0, stage="P0"):
     """The tuple _evaluate_mechanics_for_sheet expects.
 
     THE ORDER IS A TRAP: the worker unpacks (gammaSC, gammaHC_ratio,
@@ -91,7 +109,7 @@ def build_task(initial, gamma_sc, R_gamma, R_alpha, A0):
     invisible there (and its comment lists them the other way round). Here the
     two differ, so getting it backwards would silently swap the experiment.
     """
-    return (float(gamma_sc), float(R_gamma), float(R_alpha), initial, STAGE,
+    return (float(gamma_sc), float(R_gamma), float(R_alpha), initial, stage,
             list(g2.ABLATED_CELLS), g2.POST_ABLATION_FRAME,
             _load_saved_threshold(initial), g2.TYPE_BY,
             g2.MAX_WALL_SECONDS, g2.MIN_PROGRESS_RATE, g2.PROGRESS_WINDOW_SECONDS,
@@ -127,13 +145,15 @@ def experimental_stats(term, stage):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", default="P0", choices=list(STAGES))
     ap.add_argument("--n-sheets", dest="n_sheets", type=int, default=10)
     ap.add_argument("--workers", type=int, default=30,
                     help="30 on a 32-core VM leaves 2 cores for the parent + I/O")
     ap.add_argument("--r-gamma", dest="r_gamma", type=float, nargs="+",
-                    default=GRID_R_GAMMA)
+                    default=None, help="default: the stage's grid (see the docstring)")
     ap.add_argument("--r-alpha", dest="r_alpha", type=float, default=None,
-                    help="default: derived from the best-fitting E17.5 grid point")
+                    help="default: P0 derived from the best-fitting E17.5 grid "
+                         "point via the stress ratio; E17.5 that point's own R")
     ap.add_argument("--gamma-sc", dest="gamma_sc", type=float, default=None,
                     help="default: the gammaSC of the best-fitting E17.5 grid point")
     ap.add_argument("--step5-json", dest="step5_json",
@@ -152,10 +172,14 @@ def main():
     ap.add_argument("--no-resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    STAGE = a.stage
+    if a.r_gamma is None:
+        a.r_gamma = list(GRID_R_GAMMA_BY_STAGE[STAGE])
 
     lam, pct = measured_lambda(STAGE)
     fP, nP = hc_fraction(STAGE, a.n_sheets)
-    step5 = load_step5(a.step5_json)
+    # Step 5 is a P0 record: it seeds and snaps the P0 anchor and nothing else.
+    step5 = load_step5(a.step5_json) if STAGE == "P0" else {}
 
     print("=" * 78)
     print("STEP 5c | %s R_gamma diagnostic | %d R_gamma values | %d sheets | %d workers"
@@ -172,10 +196,13 @@ def main():
           % (gamma_sc, best_RE, best_obj))
     if a.r_alpha is not None:
         R_alpha, src = a.r_alpha, "supplied on the command line"
-    else:
+    elif STAGE == "P0":
         R_alpha = derived_r(1)[0][0]
         src = "derived from the best E17.5 point via the stress ratio"
-    R_alpha = snap_to_step5([R_alpha], step5)[0]
+    else:
+        R_alpha, src = best_RE, "the best E17.5 grid point's R"
+    if STAGE == "P0":
+        R_alpha = snap_to_step5([R_alpha], step5)[0]
     print("\n  R_alpha PINNED at %.4f  (%s)" % (R_alpha, src))
     print("  -> avg_alpha = %.4f is unchanged along the sweep, so the measured"
           " stress ratio stays matched at every point"
@@ -205,10 +232,11 @@ def main():
               % over)
 
     # The R_gamma == R_alpha point IS the coupled step-5 point (the decoupled A0
-    # formula reduces to gammaSC there), so it comes free as the sweep's anchor.
-    r_gammas = sorted(set(list(a.r_gamma) + [R_alpha]))
+    # formula reduces to gammaSC there), so at P0 it comes free as the sweep's
+    # anchor. E17.5 has no step-5 record, so it runs its grid as given.
+    r_gammas = sorted(set(list(a.r_gamma) + ([R_alpha] if STAGE == "P0" else [])))
 
-    out_path = os.path.join(RESULTS_DIR, OUT)
+    out_path = os.path.join(RESULTS_DIR, OUT[STAGE])
     done = {}
     if os.path.isfile(out_path) and not a.no_resume:
         try:
@@ -269,7 +297,8 @@ def main():
                  A0 / (np.pi / 4), state))
         if rec is None:
             for initial in initials:
-                tasks.append((key, build_task(initial, gamma_sc, Rg, R_alpha, A0)))
+                tasks.append((key, build_task(initial, gamma_sc, Rg, R_alpha, A0,
+                                              STAGE)))
     print("\n  %d point(s) to run x %d sheet(s) = %d task(s); each = 1 base + 1"
           " ablation run" % (len(tasks) // max(len(initials), 1), len(initials),
                              len(tasks)))

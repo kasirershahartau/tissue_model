@@ -225,7 +225,9 @@ Following the steps listed in SI 7.5:
 An evaluation runs on all 10 arrays of the stage, and the measurements are pooled
 into Jmech (Eq. 38). `mechanics_eval.py` runs one array; the A0 iteration in
 step 5 is in `selfconsistent_scan.py`. The grid and 1D scans in §4.2 keep A0 at
-its Eq. 34 value.
+its Eq. 34 value. `grid_fit_mechanics_v2.py`, `p0_rgamma_scan.py` and
+`selfconsistent_scan.py` take `--stage`; `p0_rgamma_scan.py` keeps its
+historical name but runs either stage.
 
 ### 4.2 The search, in the order of SI 7.5
 
@@ -245,7 +247,7 @@ if interrupted.
    1.4, 1.55, 1.757, 1.85, 1.94}.
 
    ```bash
-   <command to be added>
+   python p0_rgamma_scan.py --stage E17.5               # e17_rgamma_scan.json
    ```
 3. **ΓSC search with ΓHC at its upper bound** (the largest ΓHC giving A0 < π/4
    by Eq. 34), over ΓSC ∈ {0.009, 0.0105, 0.0125, 0.0145, 0.0175}. Best:
@@ -268,7 +270,7 @@ if interrupted.
    1.4, 1.55, 1.757, 1.85, 1.94}:
 
    ```bash
-   python p0_rgamma_scan.py                             # p0_rgamma_scan.json
+   python p0_rgamma_scan.py --stage P0                  # p0_rgamma_scan.json
    ```
 6. **ΓSC search with ΓHC at its upper bound**, over ΓSC ∈ {0.0075, 0.009,
    0.0105, 0.0125, 0.0145}. Best: αHC = 1.757, ΓSC = 0.0105, ΓHC/ΓSC = 3.851,
